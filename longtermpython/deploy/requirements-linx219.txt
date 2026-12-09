@@ -1,0 +1,15 @@
+# Candidate CPU inference environment for CPython 3.11 / Linux x86_64 / glibc 2.19.
+# Separate from the Windows development environment. Verify on the target host before release.
+fastapi==0.115.6
+uvicorn==0.34.0
+pydantic==2.10.6
+numpy==1.26.4
+pandas==2.2.3
+scipy==1.13.1
+scikit-learn==1.5.2
+matplotlib==3.8.4
+pillow==10.4.0
+contourpy==1.3.0
+kiwisolver==1.4.7
+joblib==1.4.2
+torch==2.6.0+cpu

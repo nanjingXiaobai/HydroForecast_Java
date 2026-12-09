@@ -3,7 +3,10 @@ package com.yr.wds.xinyidai.common.cev.flood.shortForecast;
 import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
-import com.nari.slsd.hps.dbmgr.conf.DBManager;
+import com.nari.slsd.hps.dbmgr.conf.DBConfiguration;
+import com.nari.slsd.hps.dbmgr.conf.ServiceJDBC;
+import com.nari.slsd.hps.dbmgr.conf.SqlManager;
+import com.nari.slsd.hps.dbmgr.dao.ClassConvertTool;
 import com.nari.slsd.hydro.backend.unified.constant.EnumConstant;
 import com.nari.slsd.hydro.backend.unified.dobj.ADXLD;
 import com.nari.slsd.hydro.backend.unified.dobj.HFIdx;
@@ -19,6 +22,12 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
@@ -40,19 +49,40 @@ public class WujiangStationProcessResult {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(WujiangStationProcessResult.class);
     private static final String CONFIG_PATH = System.getProperty("user.dir") + "/conf/forecast/stationForecastProcess.json";
+    private static final String LONG_TERM_CONFIG_PATH = System.getProperty("user.dir") + "/conf/forecast/stationForecastProcessLongTerm.json";
     private static final String ALL_MODEL = "全部模型方案";
     private static final String ALL_FORECASTER = "全部";
     private static final int DEFAULT_MAX_PLAN_COUNT = 200;
     private static final int DEFAULT_CHART_MAX_LINES = 6;
+    private static final int ADXLD_QUERY_BATCH_SIZE = 40;
+    private static final int SQL_LOG_PARAMETER_LIMIT = 20;
+    private static final String SHORT_TERM = "shortTerm";
+    private static final String LONG_TERM_MONTH = "longTermMonth";
+    private static final String LONG_TERM_XUN = "longTermXun";
+    private static final String LONG_TERM_DAY = "longTermDay";
     private static final String HFIDX_FIELDS = "ADID,YBT,YBDT,YBNUM,TIMETYPE,TIMESPAN,BFP,BADJ,HFFL,FXT,HL_1,HL_3,HL_5,HL_7,S1,S2,BREC,FPAREA,YBR,BPUB,SCHNAME,FOREOBJNAME,SECNAME,MODELNAME,RESTYPE,FORECASTTYPE";
 
     private WujiangStationProcessResult() {
     }
 
+    /** 主配置不存在时，整个站点预报过程功能不启用。 */
+    public static boolean isEnabled() {
+        return isEnabled(CONFIG_PATH);
+    }
+
+    static boolean isEnabled(String configPath) {
+        return StringUtils.isNotBlank(configPath) && new File(configPath).isFile();
+    }
+
     public static Message config(JSONObject params) {
+        if (!isEnabled()) return disabledMessage();
         JSONObject config = loadConfig();
+        JSONObject longTermConfig = loadLongTermConfig();
+        boolean longTermEnabled = isLongTermEnabled(config, longTermConfig);
         JSONObject data = new JSONObject(true);
         data.put("page", config.getJSONObject("page"));
+        data.put("resultTypes", availableResultTypes(longTermConfig, longTermEnabled));
+        data.put("longTermEnabled", longTermEnabled);
         data.put("timeTypes", config.getJSONArray("timeTypes"));
         data.put("groups", config.getJSONArray("groups"));
         data.put("elementMap", config.getJSONObject("elementMap"));
@@ -60,20 +90,35 @@ public class WujiangStationProcessResult {
     }
 
     public static Message tree(JSONObject params) {
-        JSONObject config = loadConfig();
+        if (!isEnabled()) return disabledMessage();
+        String resultType = resolveResultType(params);
+        JSONObject shortTermConfig = loadConfig();
+        JSONObject longTermConfig = loadLongTermConfig();
+        if (isLongTerm(resultType) && !isLongTermEnabled(shortTermConfig, longTermConfig)) {
+            JSONObject data = new JSONObject(true);
+            data.put("tree", new JSONArray());
+            data.put("longTermEnabled", false);
+            return new Message().ok(666, "success").addData("data", data);
+        }
+        JSONObject config = isLongTerm(resultType) ? longTermConfig : shortTermConfig;
         JSONArray configuredSequences = config.getJSONArray("sequences");
         boolean includeDisabled = params != null && params.getBooleanValue("includeDisabled");
         boolean onlyHasData = params == null || !params.containsKey("onlyHasData") || params.getBooleanValue("onlyHasData");
+        JSONObject pageConfig = shortTermConfig.getJSONObject("page");
+        boolean filterTreeByData = pageConfig == null
+                || !pageConfig.containsKey("filterTreeByData")
+                || pageConfig.getBooleanValue("filterTreeByData");
         String keyword = params == null ? "" : StringUtils.trimToEmpty(params.getString("keyword"));
 
         List<JSONObject> sequences;
         if (configuredSequences != null && !configuredSequences.isEmpty()) {
             sequences = configuredSequences.stream()
-                    .map(item -> normalizeSequence((JSONObject) item, config))
+                    .map(item -> normalizeSequence((JSONObject) item, config, resultType))
+                    .filter(item -> item != null)
                     .filter(item -> includeDisabled || item.getBooleanValue("enabled"))
                     .filter(item -> StringUtils.isBlank(keyword) || matchKeyword(item, keyword))
                     .collect(Collectors.toList());
-            if (onlyHasData) {
+            if (onlyHasData && filterTreeByData) {
                 List<JSONObject> hasDataSequences = filterSequencesWithPlan(sequences);
                 if (!hasDataSequences.isEmpty()) {
                     sequences = hasDataSequences;
@@ -89,6 +134,7 @@ public class WujiangStationProcessResult {
     }
 
     public static Message options(JSONObject params) {
+        if (!isEnabled()) return disabledMessage();
         List<HFIdx> plans = queryPlans(params, false);
 
         Set<String> modelSet = new LinkedHashSet<>();
@@ -120,6 +166,7 @@ public class WujiangStationProcessResult {
     }
 
     public static Message query(JSONObject params) {
+        if (!isEnabled()) return disabledMessage();
         LOGGER.info("[flood_stationProcess_query] requestParams={}", JSON.toJSONString(params));
         JSONObject config = loadConfig();
         JSONObject page = config.getJSONObject("page");
@@ -127,6 +174,7 @@ public class WujiangStationProcessResult {
         int chartMaxLines = intValue(page, "chartMaxLines", DEFAULT_CHART_MAX_LINES);
         int digit = resolveDigit(params, config);
         String unit = resolveUnit(params, config);
+        String resultType = resolveResultType(params);
 
         List<HFIdx> plans = queryPlans(params, true);
         boolean hasMore = plans.size() > maxPlanCount;
@@ -151,7 +199,7 @@ public class WujiangStationProcessResult {
                 continue;
             }
             process = process.stream().sorted(Comparator.comparing(ADXLD::getDt, Comparator.nullsLast(Comparator.naturalOrder()))).collect(Collectors.toList());
-            JSONObject row = buildRow(plan, process, digit);
+            JSONObject row = buildRow(plan, process, digit, resultType);
             maxStep = Math.max(maxStep, row.getIntValue("maxStep"));
             tableData.add(row);
         }
@@ -163,7 +211,7 @@ public class WujiangStationProcessResult {
 
         JSONObject data = new JSONObject(true);
         data.put("forecastSteps", forecastSteps);
-        data.put("tableHeader", buildTableHeader(maxStep));
+        data.put("tableHeader", buildTableHeader(maxStep, resultType));
         data.put("tableData", tableData);
         data.put("chartRows", tableData.stream().limit(chartMaxLines).collect(Collectors.toList()));
 
@@ -173,37 +221,40 @@ public class WujiangStationProcessResult {
         summary.put("unit", unit);
         summary.put("digit", digit);
         summary.put("hasMore", hasMore);
+        summary.put("resultType", resultType);
+        summary.put("timeGranularity", timeGranularity(resultType));
+        summary.put("timeFormat", timeFormat(resultType));
         data.put("summary", summary);
         LOGGER.info("[flood_stationProcess_query] responsePlanCount={}, maxStep={}, hasMore={}", tableData.size(), maxStep, hasMore);
         return new Message().ok(666, "success").addData("data", data);
     }
 
-    private static JSONObject buildRow(HFIdx plan, List<ADXLD> process, int digit) {
+    private static JSONObject buildRow(HFIdx plan, List<ADXLD> process, int digit, String resultType) {
         JSONObject row = new JSONObject(true);
         String ybdtFull = formatFull(plan.getYbdt());
         String ybtFull = formatFull(plan.getYbt());
         row.put("planId", firstNotBlank(plan.getAdid(), "") + "-" + ybdtFull.replaceAll("[^0-9]", ""));
         row.put("adid", plan.getAdid());
-        row.put("forecastTime", formatMinute(plan.getYbdt()));
+        row.put("forecastTime", formatDisplayTime(plan.getYbdt(), resultType));
         row.put("forecastTimeFull", ybdtFull);
-        row.put("basisTime", formatMinute(plan.getYbt()));
+        row.put("basisTime", formatDisplayTime(plan.getYbt(), resultType));
         row.put("basisTimeFull", ybtFull);
         row.put("modelName", firstNotBlank(plan.getSchname(), plan.getModelName()));
         row.put("forecaster", StringUtils.defaultIfBlank(plan.getYbr(), "--"));
-        row.put("timeStep", timeStep(plan.getTimespan()));
+        row.put("timeStep", displayTimeStep(plan.getTimespan(), resultType));
 
         JSONObject actualTimes = new JSONObject(true);
         int maxStep = 0;
         for (int i = 0; i < process.size(); i++) {
             ADXLD item = process.get(i);
-            int step = calcStep(plan, item, i);
+            int step = calcDisplayStep(plan, item, i, resultType);
             if (step < 0) {
                 step = i;
             }
             maxStep = Math.max(maxStep, step);
             String prop = "v" + step;
             row.put(prop, round(item.getD(), digit));
-            actualTimes.put(prop, formatMinute(item.getDt()));
+            actualTimes.put(prop, formatDisplayTime(item.getDt(), resultType));
         }
         row.put("actualTimes", actualTimes);
         row.put("maxStep", maxStep);
@@ -222,7 +273,46 @@ public class WujiangStationProcessResult {
         return (int) Math.round(diffHours / timeSpan);
     }
 
+    private static int calcMonthStep(HFIdx plan, ADXLD item, int index) {
+        Calendar start = item.getT() != null ? item.getT() : plan.getYbt();
+        Calendar dt = item.getDt();
+        int timeSpan = plan.getTimespan() > 0 ? plan.getTimespan() : 1;
+        if (start == null || dt == null) {
+            return index;
+        }
+        int months = (dt.get(Calendar.YEAR) - start.get(Calendar.YEAR)) * 12
+                + dt.get(Calendar.MONTH) - start.get(Calendar.MONTH);
+        return Math.round((float) months / timeSpan);
+    }
+
+    private static int calcDisplayStep(HFIdx plan, ADXLD item, int index, String resultType) {
+        if (LONG_TERM_MONTH.equals(resultType)) {
+            return calcMonthStep(plan, item, index);
+        }
+        Calendar start = item.getT() != null ? item.getT() : plan.getYbt();
+        Calendar dt = item.getDt();
+        int timeSpan = plan.getTimespan() > 0 ? plan.getTimespan() : 1;
+        if (start == null || dt == null) {
+            return index;
+        }
+        if (LONG_TERM_XUN.equals(resultType)) {
+            int startXun = start.get(Calendar.YEAR) * 36 + start.get(Calendar.MONTH) * 3 + xunIndex(start);
+            int endXun = dt.get(Calendar.YEAR) * 36 + dt.get(Calendar.MONTH) * 3 + xunIndex(dt);
+            return Math.round((float) (endXun - startXun) / timeSpan);
+        }
+        if (LONG_TERM_DAY.equals(resultType)) {
+            long diffMillis = dayStart(dt).getTimeInMillis() - dayStart(start).getTimeInMillis();
+            return Math.round((float) (diffMillis / 86400000L) / timeSpan);
+        }
+        return calcStep(plan, item, index);
+    }
+
     private static List<HFIdx> queryPlans(JSONObject params, boolean includeOptionsFilter) {
+        String resultType = resolveResultType(params);
+        if (isLongTerm(resultType) && !isLongTermEnabled(loadConfig(), loadLongTermConfig())) {
+            LOGGER.info("[flood_stationProcess_query] long-term result is disabled for current project, resultType={}", resultType);
+            return Collections.emptyList();
+        }
         List<Object> args = new ArrayList<>();
         StringBuilder sql = new StringBuilder("select ").append(HFIDX_FIELDS).append(" from HFIDX where 1=1 ");
 
@@ -250,15 +340,19 @@ public class WujiangStationProcessResult {
             }
         }
 
-        Calendar beginTime = parseCalendar(value(params, "beginTime"));
-        Calendar endTime = parseCalendar(value(params, "endTime"));
+        boolean monthly = LONG_TERM_MONTH.equals(resultType);
+        boolean dateOnly = LONG_TERM_XUN.equals(resultType) || LONG_TERM_DAY.equals(resultType);
+        Calendar beginTime = monthly ? parseMonthBoundary(value(params, "beginTime"), false)
+                : dateOnly ? parseDateBoundary(value(params, "beginTime"), false) : parseCalendar(value(params, "beginTime"));
+        Calendar endTime = monthly ? parseMonthBoundary(value(params, "endTime"), true)
+                : dateOnly ? parseDateBoundary(value(params, "endTime"), true) : parseCalendar(value(params, "endTime"));
         String timeField = "basisTime".equalsIgnoreCase(value(params, "timeType")) ? "YBT" : "YBDT";
         if (beginTime != null) {
             sql.append(" and ").append(timeField).append(" >= ? ");
             args.add(beginTime);
         }
         if (endTime != null) {
-            sql.append(" and ").append(timeField).append(" <= ? ");
+            sql.append(" and ").append(timeField).append(monthly || dateOnly ? " < ? " : " <= ? ");
             args.add(endTime);
         }
 
@@ -279,7 +373,7 @@ public class WujiangStationProcessResult {
         sql.append(" order by YBT asc, YBDT asc, SCHNAME asc ");
         logSql("HFIDX", sql.toString(), args);
         try {
-            List<HFIdx> rawPlans = DBManager.executeSql(sql.toString(), HFIdx.class, args.toArray(), "wds");
+            List<HFIdx> rawPlans = executeSqlWithRetry("HFIDX", sql.toString(), HFIdx.class, args);
             List<HFIdx> plans = rawPlans.stream()
                     .filter(item -> StringUtils.isNotBlank(explicitAdid) || matchRestType(item, params))
                     .filter(item -> StringUtils.isNotBlank(explicitAdid) || matchForecastType(item, params))
@@ -303,33 +397,41 @@ public class WujiangStationProcessResult {
             uniquePlans.putIfAbsent(planKey(plan), plan);
         }
 
-        StringBuilder sql = new StringBuilder("SELECT ADID,T,DT,D,S,FP,YBDT FROM ADXLD WHERE ");
-        List<Object> args = new ArrayList<>();
-        int index = 0;
-        for (HFIdx plan : uniquePlans.values()) {
-            if (index++ > 0) {
-                sql.append(" OR ");
-            }
-            sql.append("(ADID = ?");
-            args.add(plan.getAdid());
-            if (plan.getYbt() != null) {
-                sql.append(" AND T = ?");
-                args.add(plan.getYbt());
-            }
-            if (plan.getYbdt() != null) {
-                sql.append(" AND YBDT = ?");
-                args.add(plan.getYbdt());
-            }
-            sql.append(")");
-        }
-        sql.append(" ORDER BY ADID ASC,T ASC,YBDT ASC,DT ASC");
-        logSql("ADXLD", sql.toString(), args);
-
         long start = System.currentTimeMillis();
         try {
-            List<ADXLD> result = DBManager.executeSql(sql.toString(), ADXLD.class, args.toArray(), "wds");
-            LOGGER.info("[flood_stationProcess_query][ADXLD] requestedPlanCount={}, uniquePlanCount={}, resultCount={}, elapsedMs={}",
-                    plans.size(), uniquePlans.size(), result.size(), System.currentTimeMillis() - start);
+            List<HFIdx> uniquePlanList = new ArrayList<>(uniquePlans.values());
+            List<ADXLD> result = new ArrayList<>();
+            int batchCount = (uniquePlanList.size() + ADXLD_QUERY_BATCH_SIZE - 1) / ADXLD_QUERY_BATCH_SIZE;
+            for (int fromIndex = 0; fromIndex < uniquePlanList.size(); fromIndex += ADXLD_QUERY_BATCH_SIZE) {
+                int toIndex = Math.min(fromIndex + ADXLD_QUERY_BATCH_SIZE, uniquePlanList.size());
+                List<HFIdx> batchPlans = uniquePlanList.subList(fromIndex, toIndex);
+                StringBuilder sql = new StringBuilder("SELECT ADID,T,DT,D,S,FP,YBDT FROM ADXLD WHERE ");
+                List<Object> args = new ArrayList<>();
+                for (int index = 0; index < batchPlans.size(); index++) {
+                    HFIdx plan = batchPlans.get(index);
+                    if (index > 0) {
+                        sql.append(" OR ");
+                    }
+                    sql.append("(ADID = ?");
+                    args.add(plan.getAdid());
+                    if (plan.getYbt() != null) {
+                        sql.append(" AND T = ?");
+                        args.add(plan.getYbt());
+                    }
+                    if (plan.getYbdt() != null) {
+                        sql.append(" AND YBDT = ?");
+                        args.add(plan.getYbdt());
+                    }
+                    sql.append(")");
+                }
+                sql.append(" ORDER BY ADID ASC,T ASC,YBDT ASC,DT ASC");
+                int batchNumber = fromIndex / ADXLD_QUERY_BATCH_SIZE + 1;
+                String stage = "ADXLD_" + batchNumber + "_OF_" + batchCount;
+                logSql(stage, sql.toString(), args);
+                result.addAll(executeSqlWithRetry(stage, sql.toString(), ADXLD.class, args));
+            }
+            LOGGER.info("[flood_stationProcess_query][ADXLD] requestedPlanCount={}, uniquePlanCount={}, batchCount={}, resultCount={}, elapsedMs={}",
+                    plans.size(), uniquePlans.size(), batchCount, result.size(), System.currentTimeMillis() - start);
             return result;
         } catch (Exception e) {
             LOGGER.error("[flood_stationProcess_query][ADXLD] batch query failed", e);
@@ -340,8 +442,52 @@ public class WujiangStationProcessResult {
     private static void logSql(String stage, String sql, List<Object> args) {
         String flag = "TREE_HFIDX".equals(stage) ? "flood_stationProcess_tree" : "flood_stationProcess_query";
         LOGGER.info("[{}][{}] parameterizedSql={}", flag, stage, sql);
-        LOGGER.info("[{}][{}] parameters={}", flag, stage, args);
-        LOGGER.info("[{}][{}] executableSql={}", flag, stage, renderSql(sql, args));
+        if (args.size() <= SQL_LOG_PARAMETER_LIMIT) {
+            LOGGER.info("[{}][{}] parameters={}", flag, stage, args);
+            LOGGER.info("[{}][{}] executableSql={}", flag, stage, renderSql(sql, args));
+        } else {
+            LOGGER.info("[{}][{}] parameterCount={}, executableSql omitted", flag, stage, args.size());
+        }
+    }
+
+    private static <T> List<T> executeSqlWithRetry(String stage, String sql, Class<T> resultType, List<Object> args) throws Exception {
+        try {
+            return executeSqlDirect(sql, resultType, args);
+        } catch (SQLException firstException) {
+            LOGGER.warn("[{}] database read failed on first attempt, retry once, reason={}", stage, firstException.getMessage());
+            return executeSqlDirect(sql, resultType, args);
+        }
+    }
+
+    private static <T> List<T> executeSqlDirect(String sql, Class<T> resultType, List<Object> args) throws Exception {
+        String serviceMark = DBConfiguration.getInstance().getServiceMark();
+        ServiceJDBC service = SqlManager.getSqlUserByService(serviceMark);
+        if (service == null) {
+            throw new SQLException("Database service is not configured: " + serviceMark);
+        }
+
+        Class.forName(service.getDriver());
+        try (Connection connection = DriverManager.getConnection(service.getUrl(), service.getUser(), service.getPassword());
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setFetchSize(50);
+            for (int i = 0; i < args.size(); i++) {
+                setStatementParameter(statement, i + 1, args.get(i));
+            }
+            try (ResultSet resultSet = statement.executeQuery()) {
+                List<T> result = ClassConvertTool.getObject(resultType.getName(), resultSet);
+                return result == null ? Collections.emptyList() : result;
+            }
+        }
+    }
+
+    private static void setStatementParameter(PreparedStatement statement, int index, Object value) throws SQLException {
+        if (value instanceof Calendar) {
+            statement.setTimestamp(index, new Timestamp(((Calendar) value).getTimeInMillis()));
+        } else if (value instanceof java.util.Date) {
+            statement.setTimestamp(index, new Timestamp(((java.util.Date) value).getTime()));
+        } else {
+            statement.setObject(index, value);
+        }
     }
 
     private static String renderSql(String sql, List<Object> args) {
@@ -375,9 +521,9 @@ public class WujiangStationProcessResult {
         String sql = "select " + HFIDX_FIELDS + " from HFIDX order by FOREOBJNAME asc, SECNAME asc, RESTYPE asc, FORECASTTYPE asc";
         List<HFIdx> list;
         try {
-            list = DBManager.executeSql(sql, HFIdx.class, new Object[]{}, "wds");
+            list = executeSqlWithRetry("SEQUENCE_HFIDX", sql, HFIdx.class, Collections.emptyList());
         } catch (Exception e) {
-            e.printStackTrace();
+            LOGGER.error("[flood_stationProcess_tree] fallback HFIDX query failed", e);
             return Collections.emptyList();
         }
         Map<String, JSONObject> map = new LinkedHashMap<>();
@@ -457,11 +603,17 @@ public class WujiangStationProcessResult {
         return tree;
     }
 
-    private static JSONObject normalizeSequence(JSONObject item, JSONObject config) {
+    private static JSONObject normalizeSequence(JSONObject item, JSONObject config, String resultType) {
         JSONObject seq = new JSONObject(true);
         seq.putAll(item);
+        if (isLongTerm(resultType)) {
+            if (!resultType.equals(item.getString("resultType"))) {
+                return null;
+            }
+        }
         seq.put("code", firstNotBlank(item.getString("code"), item.getString("sequenceCode"), item.getString("id")));
         seq.put("sequenceCode", firstNotBlank(item.getString("sequenceCode"), seq.getString("code")));
+        seq.put("resultType", resultType);
         String elementLabel = firstNotBlank(item.getString("elementLabel"), item.getString("restType"), inferElementLabel(seq.getString("sequenceCode")));
         seq.putAll(elementInfo(elementLabel, config));
         if (!seq.containsKey("enabled")) {
@@ -479,7 +631,8 @@ public class WujiangStationProcessResult {
         boolean allHaveAdid = sequences.stream()
                 .map(item -> item.getString("sequenceCode"))
                 .allMatch(StringUtils::isNumeric);
-        StringBuilder sql = new StringBuilder("select ").append(HFIDX_FIELDS).append(" from HFIDX");
+        String selectFields = allHaveAdid ? "distinct ADID" : HFIDX_FIELDS;
+        StringBuilder sql = new StringBuilder("select ").append(selectFields).append(" from HFIDX");
         if (allHaveAdid) {
             sql.append(" where ADID in (");
             for (int i = 0; i < sequences.size(); i++) {
@@ -495,7 +648,7 @@ public class WujiangStationProcessResult {
 
         long start = System.currentTimeMillis();
         try {
-            List<HFIdx> plans = DBManager.executeSql(sql.toString(), HFIdx.class, args.toArray(), "wds");
+            List<HFIdx> plans = executeSqlWithRetry("TREE_HFIDX", sql.toString(), HFIdx.class, args);
             List<JSONObject> result = sequences.stream()
                     .filter(sequence -> plans.stream().anyMatch(plan -> matchesSequence(plan, sequence)))
                     .collect(Collectors.toList());
@@ -526,13 +679,14 @@ public class WujiangStationProcessResult {
         return stationMatched && matchRestType(plan, sequence) && matchForecastType(plan, sequence);
     }
 
-    private static JSONArray buildTableHeader(int maxStep) {
+    private static JSONArray buildTableHeader(int maxStep, String resultType) {
         JSONArray header = new JSONArray();
         JSONObject base = new JSONObject(true);
         base.put("label", "方案信息");
         JSONArray baseChildren = new JSONArray();
-        baseChildren.add(column("方案时间", "forecastTime", false, null));
-        baseChildren.add(column("依据时间", "basisTime", false, null));
+        boolean monthly = LONG_TERM_MONTH.equals(resultType);
+        baseChildren.add(column(monthly ? "方案月份" : "方案时间", "forecastTime", false, null));
+        baseChildren.add(column(monthly ? "依据月份" : "依据时间", "basisTime", false, null));
         baseChildren.add(column("模型方案", "modelName", false, null));
         baseChildren.add(column("预报人员", "forecaster", false, null));
         baseChildren.add(column("步长", "timeStep", false, null));
@@ -540,9 +694,9 @@ public class WujiangStationProcessResult {
         header.add(base);
         for (int i = 0; i <= maxStep; i++) {
             JSONObject group = new JSONObject(true);
-            group.put("label", "V" + i);
+            group.put("label", stepHeader(i, resultType));
             JSONArray children = new JSONArray();
-            children.add(column(i == 0 ? "起报值" : "+" + i + "步", "v" + i, false, "numeric"));
+            children.add(column(i == 0 ? "起报值" : "+" + i + stepUnit(resultType), "v" + i, false, "numeric"));
             group.put("children", children);
             header.add(group);
         }
@@ -561,26 +715,46 @@ public class WujiangStationProcessResult {
     }
 
     private static JSONObject loadConfig() {
+        return loadJsonConfig(CONFIG_PATH, defaultConfig());
+    }
+
+    private static Message disabledMessage() {
+        return new Message().error(404, "站点预报过程功能未启用：缺少配置文件 conf/forecast/stationForecastProcess.json");
+    }
+
+    private static JSONObject loadLongTermConfig() {
+        return loadJsonConfig(LONG_TERM_CONFIG_PATH, defaultLongTermConfig());
+    }
+
+    private static JSONObject loadJsonConfig(String path, JSONObject fallback) {
         try {
-            File file = new File(CONFIG_PATH);
+            File file = new File(path);
             if (file.exists()) {
                 String content = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
                 return JSON.parseObject(content);
             }
         } catch (Exception e) {
-            e.printStackTrace();
+            LOGGER.error("load station process config failed, path={}", path, e);
         }
-        return defaultConfig();
+        return fallback;
     }
 
     private static JSONObject defaultConfig() {
         return JSON.parseObject("{\n" +
-                "  \"page\": {\"routePath\":\"/stationForecastProcess\",\"menuName\":\"乌江结果管理\",\"theme\":\"light\",\"defaultTimeType\":\"makeTime\",\"defaultTimeRangeHours\":10,\"maxPlanCount\":200,\"chartMaxLines\":6,\"fixedColumnsLeft\":4,\"enableExport\":true,\"enableEdit\":false},\n" +
+                "  \"page\": {\"routePath\":\"/stationForecastProcess\",\"menuName\":\"乌江结果管理\",\"theme\":\"light\",\"defaultResultType\":\"shortTerm\",\"defaultTimeType\":\"makeTime\",\"defaultTimeRangeHours\":10,\"maxPlanCount\":200,\"chartMaxLines\":6,\"fixedColumnsLeft\":4,\"enableExport\":true,\"enableEdit\":false},\n" +
                 "  \"timeTypes\": [{\"label\":\"预报制作时间\",\"value\":\"makeTime\",\"field\":\"YBDT\"},{\"label\":\"预报依据时间\",\"value\":\"basisTime\",\"field\":\"YBT\"}],\n" +
                 "  \"elementMap\": {\"流量\":{\"element\":\"flow\",\"label\":\"流量\",\"unit\":\"m³/s\",\"digit\":1},\"水位\":{\"element\":\"waterLevel\",\"label\":\"水位\",\"unit\":\"m\",\"digit\":2},\"区间流量\":{\"element\":\"flow\",\"label\":\"区间流量\",\"unit\":\"m³/s\",\"digit\":1}},\n" +
                 "  \"groups\": [{\"id\":\"reservoir-group\",\"label\":\"水库预报序列\",\"stationTypes\":[\"水库\"]},{\"id\":\"hydro-group\",\"label\":\"水文站预报序列\",\"stationTypes\":[\"水文站\"]},{\"id\":\"section-group\",\"label\":\"断面预报序列\",\"stationTypes\":[\"断面\"]}],\n" +
                 "  \"sequences\": []\n" +
                 "}");
+    }
+
+    private static JSONObject defaultLongTermConfig() {
+        return JSON.parseObject("{\"resultTypes\":["
+                + "{\"label\":\"短期预报\",\"value\":\"shortTerm\",\"pickerType\":\"datetime\",\"format\":\"yyyy-MM-dd HH:mm\"}],"
+                + "\"groups\":[{\"id\":\"wujiang-long-term\",\"label\":\"乌江中长期预报\"}],"
+                + "\"elementMap\":{\"流量\":{\"element\":\"flow\",\"label\":\"流量\",\"unit\":\"m³/s\",\"digit\":1}},"
+                + "\"sequences\":[]}");
     }
 
     private static JSONObject elementInfo(String label, JSONObject config) {
@@ -726,6 +900,67 @@ public class WujiangStationProcessResult {
         }
     }
 
+    private static Calendar parseMonthBoundary(String time, boolean exclusiveEnd) {
+        if (StringUtils.isBlank(time)) {
+            return null;
+        }
+        String value = time.trim();
+        if (value.matches("\\d{4}-\\d{1,2}")) {
+            String[] parts = value.split("-");
+            Calendar calendar = Calendar.getInstance();
+            calendar.clear();
+            calendar.set(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]) - 1, 1, 0, 0, 0);
+            if (exclusiveEnd) {
+                calendar.add(Calendar.MONTH, 1);
+            }
+            return calendar;
+        }
+        Calendar calendar = parseCalendar(value);
+        if (calendar != null) {
+            calendar.set(Calendar.DAY_OF_MONTH, 1);
+            calendar.set(Calendar.HOUR_OF_DAY, 0);
+            calendar.set(Calendar.MINUTE, 0);
+            calendar.set(Calendar.SECOND, 0);
+            calendar.set(Calendar.MILLISECOND, 0);
+            if (exclusiveEnd) {
+                calendar.add(Calendar.MONTH, 1);
+            }
+        }
+        return calendar;
+    }
+
+    private static Calendar parseDateBoundary(String time, boolean exclusiveEnd) {
+        if (StringUtils.isBlank(time)) {
+            return null;
+        }
+        String value = time.trim();
+        Calendar calendar = value.matches("\\d{4}-\\d{2}-\\d{2}")
+                ? DateFormatter.DATE_FORMATTER.parseCalendar(value)
+                : parseCalendar(value);
+        if (calendar == null) {
+            return null;
+        }
+        calendar = dayStart(calendar);
+        if (exclusiveEnd) {
+            calendar.add(Calendar.DAY_OF_MONTH, 1);
+        }
+        return calendar;
+    }
+
+    private static Calendar dayStart(Calendar source) {
+        Calendar calendar = (Calendar) source.clone();
+        calendar.set(Calendar.HOUR_OF_DAY, 0);
+        calendar.set(Calendar.MINUTE, 0);
+        calendar.set(Calendar.SECOND, 0);
+        calendar.set(Calendar.MILLISECOND, 0);
+        return calendar;
+    }
+
+    private static int xunIndex(Calendar calendar) {
+        int day = calendar.get(Calendar.DAY_OF_MONTH);
+        return day <= 10 ? 0 : day <= 20 ? 1 : 2;
+    }
+
     private static Object round(Double value, int digit) {
         if (value == null) {
             return null;
@@ -741,8 +976,158 @@ public class WujiangStationProcessResult {
         return TimeUtil.CalendarToString(calendar, DateFormatter.MINUTE_FORMATTER);
     }
 
+    private static String formatMonth(Calendar calendar) {
+        if (calendar == null) {
+            return "";
+        }
+        return String.format("%04d-%02d", calendar.get(Calendar.YEAR), calendar.get(Calendar.MONTH) + 1);
+    }
+
+    private static String formatDate(Calendar calendar) {
+        if (calendar == null) {
+            return "";
+        }
+        return String.format("%04d-%02d-%02d", calendar.get(Calendar.YEAR), calendar.get(Calendar.MONTH) + 1,
+                calendar.get(Calendar.DAY_OF_MONTH));
+    }
+
+    private static String formatXun(Calendar calendar) {
+        if (calendar == null) {
+            return "";
+        }
+        String[] names = {"上旬", "中旬", "下旬"};
+        return formatMonth(calendar) + " " + names[xunIndex(calendar)];
+    }
+
+    private static String formatDisplayTime(Calendar calendar, String resultType) {
+        if (LONG_TERM_MONTH.equals(resultType)) {
+            return formatMonth(calendar);
+        }
+        if (LONG_TERM_XUN.equals(resultType)) {
+            return formatXun(calendar);
+        }
+        if (LONG_TERM_DAY.equals(resultType)) {
+            return formatDate(calendar);
+        }
+        return formatMinute(calendar);
+    }
+
     private static String timeStep(int timeSpan) {
         return (timeSpan > 0 ? timeSpan : 1) + "小时";
+    }
+
+    private static String displayTimeStep(int timeSpan, String resultType) {
+        if (SHORT_TERM.equals(resultType)) {
+            return timeStep(timeSpan);
+        }
+        return (timeSpan > 0 ? timeSpan : 1) + stepUnit(resultType);
+    }
+
+    private static String resolveResultType(JSONObject params) {
+        String type = firstNotBlank(value(params, "resultType"), value(params, "forecastPeriodType"));
+        if (LONG_TERM_MONTH.equalsIgnoreCase(type) || "month".equalsIgnoreCase(type) || "mediumLongTerm".equalsIgnoreCase(type)) {
+            return LONG_TERM_MONTH;
+        }
+        if (LONG_TERM_XUN.equalsIgnoreCase(type) || "xun".equalsIgnoreCase(type)) {
+            return LONG_TERM_XUN;
+        }
+        if (LONG_TERM_DAY.equalsIgnoreCase(type) || "day".equalsIgnoreCase(type)) {
+            return LONG_TERM_DAY;
+        }
+        return SHORT_TERM;
+    }
+
+    private static boolean isLongTerm(String resultType) {
+        return !SHORT_TERM.equals(resultType);
+    }
+
+    private static JSONArray availableResultTypes(JSONObject longTermConfig, boolean longTermEnabled) {
+        JSONArray configured = longTermConfig.getJSONArray("resultTypes");
+        JSONArray result = new JSONArray();
+        if (configured != null) {
+            for (int i = 0; i < configured.size(); i++) {
+                JSONObject item = configured.getJSONObject(i);
+                if (longTermEnabled || SHORT_TERM.equals(item.getString("value"))) {
+                    result.add(item);
+                }
+            }
+        }
+        if (result.isEmpty()) {
+            JSONObject shortTerm = new JSONObject(true);
+            shortTerm.put("label", "短期预报");
+            shortTerm.put("value", SHORT_TERM);
+            shortTerm.put("pickerType", "datetime");
+            shortTerm.put("format", "yyyy-MM-dd HH:mm");
+            shortTerm.put("granularity", "hour");
+            result.add(shortTerm);
+        }
+        return result;
+    }
+
+    private static boolean isLongTermEnabled(JSONObject shortTermConfig, JSONObject longTermConfig) {
+        if (!isEnabled(LONG_TERM_CONFIG_PATH)) {
+            return false;
+        }
+        JSONObject page = shortTermConfig.getJSONObject("page");
+        if (page != null && page.containsKey("enableLongTerm")) {
+            return page.getBooleanValue("enableLongTerm");
+        }
+        JSONArray shortSequences = shortTermConfig.getJSONArray("sequences");
+        JSONArray longSequences = longTermConfig.getJSONArray("sequences");
+        if (shortSequences == null || longSequences == null || shortSequences.isEmpty() || longSequences.isEmpty()) {
+            return false;
+        }
+        Set<String> shortStations = new LinkedHashSet<>();
+        for (int i = 0; i < shortSequences.size(); i++) {
+            String stationName = shortSequences.getJSONObject(i).getString("stationName");
+            if (StringUtils.isNotBlank(stationName)) {
+                shortStations.add(stationName);
+            }
+        }
+        for (int i = 0; i < longSequences.size(); i++) {
+            if (shortStations.contains(longSequences.getJSONObject(i).getString("stationName"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String timeGranularity(String resultType) {
+        if (LONG_TERM_MONTH.equals(resultType)) {
+            return "month";
+        }
+        if (LONG_TERM_XUN.equals(resultType)) {
+            return "xun";
+        }
+        if (LONG_TERM_DAY.equals(resultType)) {
+            return "day";
+        }
+        return "hour";
+    }
+
+    private static String timeFormat(String resultType) {
+        return LONG_TERM_MONTH.equals(resultType) ? "yyyy-MM"
+                : isLongTerm(resultType) ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm";
+    }
+
+    private static String stepUnit(String resultType) {
+        if (LONG_TERM_MONTH.equals(resultType)) {
+            return "月";
+        }
+        if (LONG_TERM_XUN.equals(resultType)) {
+            return "旬";
+        }
+        if (LONG_TERM_DAY.equals(resultType)) {
+            return "日";
+        }
+        return "步";
+    }
+
+    private static String stepHeader(int step, String resultType) {
+        if (!isLongTerm(resultType)) {
+            return "V" + step;
+        }
+        return step == 0 ? "起报" + stepUnit(resultType) : "+" + step + stepUnit(resultType);
     }
 
     private static int resolveDigit(JSONObject params, JSONObject config) {

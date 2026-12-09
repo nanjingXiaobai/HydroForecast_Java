@@ -372,6 +372,7 @@ public class ExcleUtils {
                 queryParam = paramJson;
             }
             List<JSONObject> stationParams = resolveAchievementStationParams(queryParam);
+            orderAchievementSheets(stationParams, queryParam.getJSONArray("stationSheetOrder"));
             if (stationParams.isEmpty() || !hasAchievementStationParam(stationParams)) {
                 throw new IllegalArgumentException("calculateTrafficExcel requires valid userName, falx, ly and forecast object data; station names are resolved by backend.");
             }
@@ -479,6 +480,17 @@ public class ExcleUtils {
         header.add(column("\u9884\u62a5\u4f9d\u636e\u65f6\u95f4", "\u9884\u62a5\u4f9d\u636e\u65f6\u95f4"));
         header.add(column("\u9884\u62a5\u5458", "\u9884\u62a5\u5458"));
         return header;
+    }
+
+    static void orderAchievementSheets(List<JSONObject> stations, JSONArray treeOrder) {
+        if (treeOrder == null || treeOrder.isEmpty()) return;
+        Map<String, Integer> rank = new HashMap<>();
+        for (int i = 0; i < treeOrder.size(); i++) {
+            String name = treeOrder.getString(i);
+            if (StrUtil.isNotBlank(name)) rank.putIfAbsent(name, i);
+        }
+        // Stable sort: keep all exported stations, even if the site tree omits one.
+        stations.sort(Comparator.comparingInt(s -> rank.getOrDefault(s.getString("name"), Integer.MAX_VALUE)));
     }
 
     private List<JSONObject> resolveAchievementStationParams(JSONObject queryParam) {

@@ -296,7 +296,7 @@ public class LongTermResult {
                     jsonObject.put("Time", time);
                     jsonObject.put("disTime", disTime);
                     if (flag) {
-                        long id = hfDataPoint.m_dpid;
+                        String id = hfDataPoint.m_dpid;
                         jsonObject.put("id", id);
                         //添加频率  频率计算值
                         if (RSTime.RSTimeType.RSMonth == rsTimeType && null != STATIONLIST) {
@@ -351,7 +351,8 @@ public class LongTermResult {
         //修改预报数据
         //对应方法：boolean modifyForecastData(String userName, String foreObjName, Long id, Calendar time, double value)
 
-        String userName = ForecastRequestUtil.getRequestUserName();
+        //String userName = ForecastRequestUtil.getRequestUserName();
+        String userName = params.getString("userName");
 
         //方案描述
         //String description=params.getString("description");
@@ -399,7 +400,8 @@ public class LongTermResult {
         //返回格式：boolean型，如果保存成功，返回true，如果出错，返回false
 
         //用户名
-        String userName = ForecastRequestUtil.getRequestUserName();
+        //String userName = ForecastRequestUtil.getRequestUserName();
+        String userName = params.getString("userName");
 
         //方案描述
         String description = params.getString("description");

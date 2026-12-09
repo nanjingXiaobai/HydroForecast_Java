@@ -18,6 +18,7 @@ import com.alibaba.fastjson.TypeReference;
 import com.nari.slsd.hps.dbmgr.conf.DBManager;
 import com.nari.slsd.hps.dbmgr.conf.SqlManager;
 import com.nari.slsd.hydro.backend.HFWebService;
+import com.nari.slsd.hydro.backend.HydroForecastObj;
 import com.nari.slsd.hydro.backend.hf.model.SchemeModel.HFForeObj;
 import com.nari.slsd.hydro.backend.hf.model.SchemeModel.HFScheme;
 import com.nari.slsd.hydro.backend.hf.model.TopologyModel.HFPreStation;
@@ -31,11 +32,13 @@ import com.nari.slsd.hydro.backend.unified.constant.EnumConstant;
 import com.nari.slsd.hydro.backend.unified.constant.FilePathConstant;
 import com.nari.slsd.hydro.backend.unified.dbi.HFDatabaseDoc;
 import com.nari.slsd.hydro.backend.unified.dobj.*;
+import com.nari.slsd.rsdss.resources.StringConstant;
 import com.sgepri.ce.db.ResultSetInterface;
 import com.sgepri.ce.db.util.DBOpUtil;
 import com.sgepri.ce.db.util.DBSplitUtil;
 import com.sgepri.ce.util.TimeFunc;
 import com.yr.wds.xinyidai.common.cev.flood.config.HFAutoForeFloodService;
+import com.yr.wds.xinyidai.common.cev.flood.agentdata.YalongNaturalFlowCalculator;
 import com.yr.wds.xinyidai.common.cev.flood.enums.SequenceType;
 import com.yr.wds.xinyidai.common.cev.flood.util.*;
 import org.apache.commons.lang.ArrayUtils;
@@ -51,6 +54,8 @@ import org.w3c.dom.NodeList;
 
 import javax.annotation.PostConstruct;
 import java.io.File;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.text.DecimalFormat;
@@ -65,6 +70,25 @@ import java.util.stream.Collectors;
 @PropertySource(value = {"classpath:floodConfig.properties",}, encoding = "utf-8")
 @Component
 public class FloodResults {
+
+    /** 供应商定义的运行时虚拟降雨源名称，不能作为真实气象产品提交权重或查询数据库。 */
+    private static final String MULTI_SOURCE_WEIGHTED_RAIN_NAME = "多产品加权";
+
+    /** 多站成果接口按雅砻江拓扑累计大区间流量时使用的可选业务类型。 */
+    private static final String NATURAL_FLOW_TYPE = "天然流量";
+
+    /** 多站成果接口按业务电站边界合并局部区间流量时使用的可选业务类型。 */
+    private static final String INTERVAL_FLOW_TYPE = "区间流量";
+
+    /** 供应商定义的四类大区间流量成果。 */
+    private static final Set<String> WHOLE_REGION_FLOW_DATA_SETS = Collections.unmodifiableSet(
+            new LinkedHashSet<>(Arrays.asList(
+                    "m_WholeRegQCal",
+                    "m_WholeRegFPAvgQCal",
+                    "m_WholeRegFPMaxQCal",
+                    "m_WholeRegFPMinQCal")));
+
+    private static final String NATURAL_FLOW_SERIES_SEPARATOR = "\u001f";
 
     private static int defaulttype;
 
@@ -148,6 +172,13 @@ public class FloodResults {
         }
     }
 
+    private static boolean wholeRegionMapRainfallEnabled = false;
+
+    @Value("${flood.map.whole-region-rainfall:false}")
+    public void setWholeRegionMapRainfallEnabled(boolean enabled) {
+        wholeRegionMapRainfallEnabled = enabled;
+    }
+
     public static HFWebService hfWebService = null;
 
 
@@ -155,6 +186,10 @@ public class FloodResults {
 
     private static String TIME_STYLE = "Time";
 
+    /**
+     * 页面默认选项。可选 falx 仅决定返回的数据时段列表和单位，不切换用户预报会话。
+     * 未传或空白 falx 保留旧行为（第一个方案）；传值须为 faList 中的准确方案名。
+     */
     public static Message defaultData(JSONObject params) {
 
         Map<String, Object> result = new HashMap<>();
@@ -163,6 +198,11 @@ public class FloodResults {
 
         //方案类型
         List<String> faList = hfWebService.getAllSchemeNameList();
+
+        String requestedSchemeName = params.getString("falx");
+        if (StrUtil.isNotBlank(requestedSchemeName) && !faList.contains(requestedSchemeName)) {
+            return new Message().error(400, "falx无效，请使用faList中的方案名称");
+        }
 
 
         //获取所有的预报模式
@@ -201,7 +241,8 @@ public class FloodResults {
             timeMap.put(x, time);
         });
 
-        String currentSchemeName = faList.isEmpty() ? null : faList.get(0);
+        String currentSchemeName = StrUtil.isNotBlank(requestedSchemeName)
+                ? requestedSchemeName : (faList.isEmpty() ? null : faList.get(0));
         HFSchemeType currentSchemeType = StrUtil.isBlank(currentSchemeName)
                 ? null
                 : HFSchemeType.getSchemeTypeByName(currentSchemeName);
@@ -718,6 +759,22 @@ public class FloodResults {
 
     }
 
+    /**
+     * 重庆大唐独立会商页专用实时计算入口。
+     * 原 floodCalculation 在 forecast 后会读取一次断面统计，但该中间结果未参与返回，
+     * 随后 jisuan 又会完整读取一次；这里保持最终返回完全一致，只执行一次统计读取。
+     */
+    public static Message floodCalculationForConsultation(JSONObject params) {
+        String userName = params.getString("userName");
+        List<String> foreObjNameVec = JSONObject.parseArray(params.getString("ybdx"), String.class);
+        String ly = params.getString("ly");
+        String falx = params.getString("falx");
+        boolean isSimu = params.getBoolean("isSimu") != null && params.getBoolean("isSimu");
+
+        hfWebService.forecast(userName, isSimu);
+        return jisuan(foreObjNameVec, ly, falx, userName);
+    }
+
 
     /**
      * 获取预报计算
@@ -826,6 +883,11 @@ public class FloodResults {
     }
 
     public static Message achievementDisplay(JSONObject params) throws Exception {
+        return achievementDisplay(params, false);
+    }
+
+    // 多站预报结果复用单站组装逻辑时，必须在查询前跳过实测，避免依赖历史缓存。
+    private static Message achievementDisplay(JSONObject params, boolean forecastOnly) throws Exception {
 
 
         //表格组件表头
@@ -894,7 +956,8 @@ public class FloodResults {
         //对应方法：List<Map<String, Object>> getSecObservedListMap(String userName, String basinName, String foreObjName,String sectionName)
         //传入参数：用户名，流域名，预报对象名，断面名）
         //返回格式：主键分别为类型type、名称name以及数据data
-        List<Map<String, Object>> hisList = hfWebService.getSecObservedListMap(userName, basinName, foreObjName, sectionName);
+        List<Map<String, Object>> hisList = forecastOnly ? Collections.emptyList()
+                : hfWebService.getSecObservedListMap(userName, basinName, foreObjName, sectionName);
         //System.out.println(sectionName + flag);
         //(传入参数：用户名，流域名，预报对象名，模型方案名，断面名，序列类型（0:不考虑降雨,1:倾向值,2:上限值,3:下限值）
         Map<String, Map<String, Map<String, Object>>> secForecastMap = hfWebService.getSecForecastListMap(userName, basinName, foreObjName, sectionName, flag, typeList);
@@ -1063,7 +1126,8 @@ public class FloodResults {
         //			String sectionName)
         //传入参数：用户名，预报对象名，断面名
         //返回格式：两层map，外层主键为模型名称，内层主键为预报序列名称，最内侧的主键为序列键，type为序列类型，data为数据序列
-        List<Map<String, Object>> hfList = hfWebService.getSecDispatchLimitedInfo(userName, foreObjName, sectionName);
+        List<Map<String, Object>> hfList = forecastOnly ? Collections.emptyList()
+                : hfWebService.getSecDispatchLimitedInfo(userName, foreObjName, sectionName);
         for (Map<String, Object> map : hfList) {
             JSONObject tr = new JSONObject();
             String name = map.get("name").toString();
@@ -1121,6 +1185,7 @@ public class FloodResults {
         specialTableHeader.add(tr3);
         result.put("specialTableHeader", specialTableHeader);
         result.put("tableData", tableData);
+
         JSONObject markArea = new JSONObject();
         JSONArray markAreaList = new JSONArray();
 
@@ -1260,6 +1325,22 @@ public class FloodResults {
     }
 
     public static Message achievementDisplayAll(JSONObject params) throws Exception {
+        String userName = params.getString("userName");
+        if (StringUtils.isBlank(userName) || hfWebService.forecastMap.get(userName) == null) {
+            return new Message().error(400, "当前用户没有预报会话，请先完成初始化和预报计算");
+        }
+        try {
+            return achievementDisplayAllInternal(params);
+        } catch (NullPointerException ex) {
+            org.slf4j.LoggerFactory.getLogger(FloodResults.class).error(
+                    "多站预报成果读取失败，userName={}", userName, ex);
+            return new Message().error(500,
+                    "多站预报成果读取失败：会话或成果数据不完整，请确认同一用户已依次成功调用"
+                            + "flood_initReadConditions、flood_init、flood_calculation；若已完成，请检查后台异常日志");
+        }
+    }
+
+    private static Message achievementDisplayAllInternal(JSONObject params) throws Exception {
 
         //表格组件表头
         List tr1 = new ArrayList();
@@ -1277,8 +1358,25 @@ public class FloodResults {
         String basinName = params.getString("ly");
         //预报对象名
         String foreObjName = params.getString("dx");
+        // 雅砻江项目批量查询兼容：固定前端将“预报电站”作为分组名称传入 dx，
+        // 但供应商接口要求 dx 必须是真实预报对象名。现场存在两种方案结构：
+        // 1. 每个电站分别配置为 foreObj/outSection；2. 一个总 foreObj 下配置多个 interSection。
+        // 下方按当前方案拓扑自动反查每个断面所属的真实 foreObj，其他项目的真实 dx 不受影响。
+        boolean forecastStationGroup = "预报电站".equals(foreObjName);
         //用户名
         String userName = params.getString("userName");
+        String requestedFlowType = StringUtils.trim(params.getString("flowType"));
+        boolean forecastOnlyInflow = StringUtils.isBlank(requestedFlowType)
+                || "入库流量".equals(requestedFlowType);
+        boolean skipObserved = forecastOnlyInflow || NATURAL_FLOW_TYPE.equals(requestedFlowType)
+                || INTERVAL_FLOW_TYPE.equals(requestedFlowType);
+        // 与区间流量、天然流量使用同一个起报边界；前延展示时段不是预报成果。
+        HFRunConSet inflowRunConSet = forecastOnlyInflow ? hfWebService.getRunconset(userName) : null;
+        Calendar inflowForecastBeginTime = inflowRunConSet == null
+                ? null : inflowRunConSet.getForeBTime();
+        long inflowForecastBeginMillis = inflowForecastBeginTime == null
+                ? Long.MAX_VALUE : inflowForecastBeginTime.getTimeInMillis();
+        Map<String, Set<String>> observedPropsByStation = new LinkedHashMap<>();
 
         // 【新增】兼容 name 传入字符串或数组，统一转为 List 进行遍历
         List<String> sectionNames = new ArrayList<>();
@@ -1330,8 +1428,17 @@ public class FloodResults {
         Map<String, Object> globalProbMap = new LinkedHashMap<>();
         Map<String, Boolean> globalShowConfigMap = new LinkedHashMap<>();
 
+        // 虚拟分组名不能直接传给供应商接口；一次性解析断面与真实预报对象的对应关系。
+        // 未找到映射时仍保留原来的“断面名即预报对象名”行为，避免扩大兼容范围。
+        Map<String, String> sectionForeObjMap = forecastStationGroup
+                ? resolveSectionForeObjMap(basinName, sectionNames)
+                : Collections.emptyMap();
+
         // 【新增核心循环】遍历所有传入的站点断面
         for (String sectionName : sectionNames) {
+            String currentForeObjName = forecastStationGroup
+                    ? sectionForeObjMap.getOrDefault(sectionName, sectionName)
+                    : foreObjName;
             boolean flag = false;
             //获取全局的断面,判断是都是龙头断面
             for (int i = 0; i < hfSectionList.size(); i++) {
@@ -1342,13 +1449,29 @@ public class FloodResults {
             }
 
             //获取实测值
-            List<Map<String, Object>> hisList = hfWebService.getSecObservedListMap(userName, basinName, foreObjName, sectionName);
+            List<Map<String, Object>> hisList = skipObserved ? Collections.emptyList()
+                    : hfWebService.getSecObservedListMap(userName, basinName, currentForeObjName, sectionName);
+            if (forecastOnlyInflow) {
+                Set<String> observedProps = new LinkedHashSet<>();
+                for (Map<String, Object> observed : hisList) {
+                    Object name = observed.get("name");
+                    if (name != null) {
+                        observedProps.add(String.valueOf(name));
+                    }
+                }
+                observedPropsByStation.put(sectionName, observedProps);
+                hisList = Collections.emptyList();
+            }
 
             //获取预测值
-            Map<String, Map<String, Map<String, Object>>> secForecastMap = hfWebService.getSecForecastListMap(userName, basinName, foreObjName, sectionName, flag, typeList);
+            Map<String, Map<String, Map<String, Object>>> secForecastMap = hfWebService.getSecForecastListMap(userName, basinName, currentForeObjName, sectionName, flag, typeList);
+            if (secForecastMap == null || secForecastMap.isEmpty()) {
+                return new Message().error(400, sectionName
+                        + "没有可读取的预报成果，请先以同一用户完成flood_init和flood_calculation");
+            }
 
             //获取置信区间并合并到全局变量
-            List<Map<String, Object>> mapList = hfWebService.getSecProbForecastListMap(userName, foreObjName, sectionName, probArray);
+            List<Map<String, Object>> mapList = hfWebService.getSecProbForecastListMap(userName, currentForeObjName, sectionName, probArray);
             for (Map<String, Object> map : mapList) {
                 // 【修改】加入站点前缀防覆盖
                 String name = sectionName + "-" + map.get("confidence");
@@ -1363,9 +1486,13 @@ public class FloodResults {
             }
 
             //获取控制配置并合并到全局变量
-            Map<String, Boolean> showConfigMap = hfWebService.getSecShowConfig(userName, basinName, foreObjName, sectionName);
+            Map<String, Boolean> showConfigMap = hfWebService.getSecShowConfig(userName, basinName, currentForeObjName, sectionName);
             if (showConfigMap != null) {
                 for (Map.Entry<String, Boolean> entry : showConfigMap.entrySet()) {
+                    if (forecastOnlyInflow
+                            && observedPropsByStation.get(sectionName).contains(entry.getKey())) {
+                        continue;
+                    }
                     // 【修改】加入站点前缀防覆盖
                     globalShowConfigMap.put(sectionName + "-" + entry.getKey(), entry.getValue());
                 }
@@ -1468,6 +1595,8 @@ public class FloodResults {
                             object.put("dispatch", seMap.get(keyName).get("dispatch"));
                             object.put("showName", seMap.get(keyName).get("showName"));
                             object.put("modelSchName", str);
+                            object.put("dataSetName", keyName);
+                            object.put("stationName", normalizeYalongNaturalFlowStation(sectionName));
                             object.put("serieColor", seMap.get(keyName).get("serieColor"));
                             outside.put("children", CollUtil.newArrayList(object));
                             list.add(outside);
@@ -1506,7 +1635,9 @@ public class FloodResults {
             secondHeader.addAll(tableHeaderSecond);
 
             //获取断面调度限制信息
-            List<Map<String, Object>> hfList = hfWebService.getSecDispatchLimitedInfo(userName, foreObjName, sectionName);
+            List<Map<String, Object>> hfList = forecastOnlyInflow
+                    ? Collections.emptyList()
+                    : hfWebService.getSecDispatchLimitedInfo(userName, currentForeObjName, sectionName);
             for (Map<String, Object> map : hfList) {
                 JSONObject tr = new JSONObject();
                 // 【修改】同样的，为防止多站点key冲突，限制信息也增加站点前缀
@@ -1558,6 +1689,15 @@ public class FloodResults {
         specialTableHeader.add(tr3);
         result.put("specialTableHeader", specialTableHeader);
         result.put("tableData", tableData);
+
+        // 雅砻江两个跨中间预报对象的业务电站统一使用组合面雨量：
+        // 杨房沟=(孟底沟段+杨房沟段)/2，锦西=(卡拉段+锦西段)/2。
+        // 这里先改多站公共表，后续普通、区间流量和天然流量三种返回会共用同一雨量结果。
+        List<String> compositeRainfallWarnings = applyYalongCompositeRainfall(
+                userName, basinName, typeList, modelS, rsTimeType, result);
+        if (CollUtil.isNotEmpty(compositeRainfallWarnings)) {
+            result.put("warnings", compositeRainfallWarnings);
+        }
         JSONObject markArea = new JSONObject();
         JSONArray markAreaList = new JSONArray();
 
@@ -1665,12 +1805,1338 @@ public class FloodResults {
         //所有置信区间
         String[] strArr = hfWebService.getProbArray(userName);
 
-        return new Message().ok(666, "success")
+        boolean naturalFlowRequested = NATURAL_FLOW_TYPE.equals(requestedFlowType);
+        boolean intervalFlowRequested = INTERVAL_FLOW_TYPE.equals(requestedFlowType);
+        boolean derivedFlowRequested = naturalFlowRequested || intervalFlowRequested;
+
+        if (forecastOnlyInflow) {
+            retainForecastRows(result.get("tableData"), inflowForecastBeginMillis);
+            retainForecastProbabilityRows(globalProbMap, inflowForecastBeginMillis);
+            if (inflowForecastBeginTime == null) {
+                List<String> warnings = new ArrayList<>();
+                appendStringWarnings(warnings, result.get("warnings"));
+                warnings.add("未找到当前会话的预报起始时间，无法按起报时间返回入库流量成果");
+                result.put("warnings", warnings);
+            }
+        }
+
+        // 普通多站接口保留原来的双结构；派生流量模式只返回合并绘图表，
+        // 避免再次附带六份完整单站结果造成响应体过大。
+        Map<String, Map<String, Object>> stationResults = new LinkedHashMap<>();
+        if (!derivedFlowRequested) {
+            for (String sectionName : sectionNames) {
+                String currentForeObjName = forecastStationGroup
+                        ? sectionForeObjMap.getOrDefault(sectionName, sectionName)
+                        : foreObjName;
+                JSONObject stationParams = JSONObject.parseObject(params.toJSONString());
+                stationParams.put("name", sectionName);
+                stationParams.put("dx", currentForeObjName);
+                Message stationMessage = achievementDisplay(stationParams, forecastOnlyInflow);
+                Map<String, Object> stationResponse = new LinkedHashMap<>(stationMessage.getData());
+                if (forecastOnlyInflow) {
+                    removeNonForecastStationSeries(stationResponse,
+                            observedPropsByStation.get(sectionName));
+                }
+                String normalizedStationName = normalizeYalongNaturalFlowStation(sectionName);
+                Object stationResult = stationResponse.get("data");
+                if (("杨房沟".equals(normalizedStationName) || "锦西".equals(normalizedStationName))
+                        && stationResult instanceof Map) {
+                    Map<String, Object> stationResultMap = (Map<String, Object>) stationResult;
+                    List<String> stationRainWarnings = applyYalongCompositeRainfall(
+                            userName, basinName, typeList, modelS, rsTimeType, stationResultMap);
+                    if (CollUtil.isNotEmpty(stationRainWarnings)) {
+                        List<String> mergedWarnings = new ArrayList<>();
+                        appendStringWarnings(mergedWarnings, stationResultMap.get("warnings"));
+                        appendStringWarnings(mergedWarnings, stationRainWarnings);
+                        stationResultMap.put("warnings", mergedWarnings);
+                    }
+                }
+                if (forecastOnlyInflow) {
+                    Object stationData = stationResponse.get("data");
+                    if (stationData instanceof Map) {
+                        retainForecastRows(((Map<?, ?>) stationData).get("tableData"),
+                                inflowForecastBeginMillis);
+                    }
+                    retainForecastProbabilityRows(stationResponse.get("probForecast"),
+                            inflowForecastBeginMillis);
+                }
+                stationResults.put(sectionName, stationResponse);
+            }
+        }
+
+        // 天然流量、区间流量模式直接替换原 data 中的绘图表，前端继续读取
+        // data.tableData/tableHeader，避免相同时间序列重复占用响应体。
+        if (naturalFlowRequested) {
+            Map<String, Object> naturalFlowResult = buildYalongNaturalFlowResult(
+                    userName, basinName, sectionNames, typeList, modelS, rsTimeType, result);
+            replaceResultTableWithDerivedFlow(result, naturalFlowResult, NATURAL_FLOW_TYPE);
+        } else if (intervalFlowRequested) {
+            Map<String, Object> intervalFlowResult = buildYalongIntervalFlowResult(
+                    userName, basinName, sectionNames, typeList, modelS, rsTimeType, result);
+            replaceResultTableWithDerivedFlow(result, intervalFlowResult, INTERVAL_FLOW_TYPE);
+        }
+
+        Message response = new Message().ok(666, "success")
                 .addData("data", result)
                 .addData("modelScheme", globalModelScheme)
                 .addData("confidenceInterval", strArr)
-                .addData("probForecast", globalProbMap) // 【修改】放入了包含站名前缀的集合
-                .addData("showConfigMap", globalShowConfigMap); // 【修改】放入了包含站名前缀的集合
+                .addData("probForecast", globalProbMap); // 【修改】放入了包含站名前缀的集合
+
+        if (!derivedFlowRequested) {
+            response.addData("showConfigMap", globalShowConfigMap) // 【修改】放入了包含站名前缀的集合
+                    .addData("stationResults", stationResults);
+        }
+
+        return response;
+    }
+
+    /** 与派生流量一致：保留起报时刻及其后的数据点。无法解析的时间不作为预报数据返回。 */
+    static void retainForecastRows(Object rawRows, long forecastBeginMillis) {
+        if (!(rawRows instanceof List)) {
+            return;
+        }
+        ((List<?>) rawRows).removeIf(rawRow -> {
+            if (!(rawRow instanceof Map)) {
+                return true;
+            }
+            Object rawTime = ((Map<?, ?>) rawRow).get(TIME_STYLE);
+            if (rawTime == null) {
+                return true;
+            }
+            try {
+                return parseForecastRowTime(String.valueOf(rawTime)) < forecastBeginMillis;
+            } catch (Exception e) {
+                return true;
+            }
+        });
+    }
+
+    /** 供应商小时格式只有 yyyy-MM-dd HH，通用解析会丢失小时，必须显式指定格式。 */
+    private static long parseForecastRowTime(String time) {
+        String text = time.trim();
+        if (text.matches("\\d{4}-\\d{2}-\\d{2} \\d{2}")) {
+            return DateUtil.parse(text, "yyyy-MM-dd HH").getTime();
+        }
+        return DateUtil.parse(text).getTime();
+    }
+
+    private static void retainForecastProbabilityRows(Object rawProbForecast,
+                                                      long forecastBeginMillis) {
+        if (!(rawProbForecast instanceof Map)) {
+            return;
+        }
+        for (Object rawBounds : ((Map<?, ?>) rawProbForecast).values()) {
+            if (!(rawBounds instanceof Map)) {
+                continue;
+            }
+            for (Object rawRows : ((Map<?, ?>) rawBounds).values()) {
+                if (!(rawRows instanceof List)) {
+                    continue;
+                }
+                ((List<?>) rawRows).removeIf(rawRow -> {
+                    if (!(rawRow instanceof Map)) {
+                        return true;
+                    }
+                    Object rawTime = ((Map<?, ?>) rawRow).get(TIME_STYLE);
+                    if (rawTime == null) {
+                        return true;
+                    }
+                    try {
+                        return parseForecastRowTime(String.valueOf(rawTime))
+                                < forecastBeginMillis;
+                    } catch (Exception e) {
+                        return true;
+                    }
+                });
+            }
+        }
+    }
+
+    /** 默认入库流量仍保留单站双结构，绘图表仅保留预报序列。 */
+    static void removeNonForecastStationSeries(
+            Map<String, Object> stationResponse, Set<String> observedProps) {
+        if (stationResponse == null || observedProps == null) {
+            return;
+        }
+        Object rawData = stationResponse.get("data");
+        if (!(rawData instanceof Map)) {
+            return;
+        }
+        Map<String, Object> stationData = (Map<String, Object>) rawData;
+        Object rawHeaders = stationData.get("tableHeader");
+        Set<String> removedProps = new LinkedHashSet<>(observedProps);
+        int removedObservedCount = 0;
+        if (rawHeaders instanceof List) {
+            List<?> headers = (List<?>) rawHeaders;
+            int[] observedCount = {0};
+            headers.removeIf(rawHeader -> {
+                JSONObject header = toJsonObject(rawHeader);
+                if (header == null) {
+                    return false;
+                }
+                Object rawChildren = header.get("children");
+                if (!(rawChildren instanceof List)) {
+                    String prop = header.getString("prop");
+                    if (observedProps.contains(prop)) {
+                        observedCount[0]++;
+                        return true;
+                    }
+                    return false;
+                }
+                for (Object rawChild : (List<?>) rawChildren) {
+                    JSONObject child = toJsonObject(rawChild);
+                    if (child != null) {
+                        String prop = child.getString("prop");
+                        if (observedProps.contains(prop)) {
+                            observedCount[0]++;
+                            return true;
+                        }
+                        if (Boolean.FALSE.equals(child.getBoolean("showCol"))) {
+                            removedProps.add(prop);
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            });
+            removedObservedCount = observedCount[0];
+        }
+        Object rawRows = stationData.get("tableData");
+        if (rawRows instanceof List) {
+            for (Object rawRow : (List<?>) rawRows) {
+                if (rawRow instanceof Map) {
+                    for (String prop : removedProps) {
+                        ((Map<?, ?>) rawRow).remove(prop);
+                    }
+                }
+            }
+        }
+        Object rawSpecialHeaders = stationData.get("specialTableHeader");
+        if (rawSpecialHeaders instanceof List) {
+            for (Object rawLine : (List<?>) rawSpecialHeaders) {
+                if (rawLine instanceof List) {
+                    List<?> line = (List<?>) rawLine;
+                    int count = Math.min(removedObservedCount, Math.max(0, line.size() - 1));
+                    line.subList(1, 1 + count).clear();
+                }
+            }
+        }
+        Object rawShowConfig = stationResponse.get("showConfigMap");
+        if (rawShowConfig instanceof Map) {
+            Map<String, Boolean> filteredShowConfig = new LinkedHashMap<>((Map<String, Boolean>) rawShowConfig);
+            for (String prop : removedProps) {
+                filteredShowConfig.remove(prop);
+            }
+            stationResponse.put("showConfigMap", filteredShowConfig);
+        }
+    }
+
+    private static void replaceResultTableWithDerivedFlow(
+            Map<String, Object> result,
+            Map<String, Object> derivedFlowResult,
+            String flowType) {
+        Object tableHeader = derivedFlowResult.get("tableHeader");
+        Object tableData = derivedFlowResult.get("tableData");
+        result.put("tableHeader", tableHeader);
+        result.put("tableData", tableData);
+        result.put("specialTableHeader", buildDerivedFlowSpecialTableHeader(tableHeader));
+        result.put("flowType", flowType);
+        List<String> warnings = new ArrayList<>();
+        appendStringWarnings(warnings, result.get("warnings"));
+        appendStringWarnings(warnings, derivedFlowResult.get("warnings"));
+        result.put("warnings", warnings);
+    }
+
+    private static void appendStringWarnings(List<String> target, Object rawWarnings) {
+        if (!(rawWarnings instanceof Collection)) {
+            return;
+        }
+        for (Object warning : (Collection<?>) rawWarnings) {
+            if (warning != null && !target.contains(String.valueOf(warning))) {
+                target.add(String.valueOf(warning));
+            }
+        }
+    }
+
+    /**
+     * 将杨房沟、锦西的原单段面雨量替换为业务大区间两段面雨量的算术平均值。
+     * 修改的是多站接口公共 result 表，因此未指定 flowType、区间流量和天然流量三种模式口径一致。
+     */
+    private static List<String> applyYalongCompositeRainfall(
+            String userName,
+            String basinName,
+            List<Integer> typeList,
+            List<String> selectedModelSchemes,
+            RSTime.RSTimeType rsTimeType,
+            Map<String, Object> result) {
+        List<String> warnings = new ArrayList<>();
+        if (!"雅砻江流域".equals(basinName) || result == null) {
+            return warnings;
+        }
+
+        Object rawHeaders = result.get("tableHeader");
+        Object rawRows = result.get("tableData");
+        if (!(rawHeaders instanceof List) || !(rawRows instanceof List)) {
+            return warnings;
+        }
+
+        List<JSONObject> leafHeaders = new ArrayList<>();
+        for (Object rawHeader : (List<?>) rawHeaders) {
+            collectResultLeafHeaders(rawHeader, leafHeaders);
+        }
+        Set<String> targetStations = new LinkedHashSet<>();
+        for (JSONObject header : leafHeaders) {
+            if (!"rain".equals(header.getString("type"))) {
+                continue;
+            }
+            String stationName = resultHeaderStationName(header);
+            if ("杨房沟".equals(stationName) || "锦西".equals(stationName)) {
+                targetStations.add(stationName);
+            }
+        }
+        if (targetStations.isEmpty()) {
+            return warnings;
+        }
+
+        Map<String, Map<String, Map<Long, BigDecimal>>> localRainfall = new LinkedHashMap<>();
+        readYalongWholeRegionRainSeries(userName, basinName, typeList, selectedModelSchemes,
+                targetStations, localRainfall, warnings);
+        Map<String, Map<String, Map<Long, BigDecimal>>> compositeRainfall =
+                YalongNaturalFlowCalculator.calculateBusinessRainfallAverages(localRainfall);
+
+        for (JSONObject header : leafHeaders) {
+            if (!"rain".equals(header.getString("type"))) {
+                continue;
+            }
+            String stationName = resultHeaderStationName(header);
+            if (!targetStations.contains(stationName)) {
+                continue;
+            }
+
+            String prop = header.getString("prop");
+            String modelScheme = header.getString("modelSchName");
+            if (StringUtils.isBlank(modelScheme)) {
+                modelScheme = header.getString("modelScheme");
+            }
+            String dataSetName = header.getString("dataSetName");
+            if (StringUtils.isBlank(dataSetName) && StringUtils.isNotBlank(prop)) {
+                int lastSeparator = prop.lastIndexOf('-');
+                if (lastSeparator >= 0 && lastSeparator + 1 < prop.length()) {
+                    dataSetName = prop.substring(lastSeparator + 1);
+                }
+            }
+
+            Map<String, Map<Long, BigDecimal>> stationSeries = compositeRainfall.get(stationName);
+            Map<Long, BigDecimal> values = stationSeries == null
+                    ? null : stationSeries.get(naturalFlowSeriesKey(modelScheme, dataSetName));
+            Map<String, String> formattedValues = new HashMap<>();
+            if (values != null) {
+                for (Map.Entry<Long, BigDecimal> valueEntry : values.entrySet()) {
+                    Calendar time = Calendar.getInstance();
+                    time.setTimeInMillis(valueEntry.getKey());
+                    String timeText = DataTransferUtil.CalendarToString(
+                            time, rsTimeType, RSTime.RSTimeFormat.LINE);
+                    formattedValues.put(timeText,
+                            DataTransferUtil.doubleFormat(valueEntry.getValue().doubleValue(), 1));
+                }
+            } else {
+                String warning = stationName + "组合面雨量缺少完整分段数据："
+                        + modelScheme + "/" + dataSetName;
+                if (!warnings.contains(warning)) {
+                    warnings.add(warning);
+                }
+            }
+
+            for (Object rawRow : (List<?>) rawRows) {
+                JSONObject row = toJsonObject(rawRow);
+                if (row == null || StringUtils.isBlank(prop)) {
+                    continue;
+                }
+                row.remove(prop);
+                String compositeValue = formattedValues.get(row.getString(TIME_STYLE));
+                if (compositeValue != null) {
+                    row.put(prop, compositeValue);
+                }
+            }
+        }
+        return warnings;
+    }
+
+    private static String resultHeaderStationName(JSONObject header) {
+        String stationName = normalizeYalongNaturalFlowStation(header.getString("stationName"));
+        if (StringUtils.isNotBlank(stationName)) {
+            return stationName;
+        }
+        String prop = header.getString("prop");
+        if (StringUtils.isBlank(prop)) {
+            return null;
+        }
+        int separatorIndex = prop.indexOf('-');
+        String propStationName = separatorIndex > 0 ? prop.substring(0, separatorIndex) : prop;
+        return normalizeYalongNaturalFlowStation(propStationName);
+    }
+
+    /** 仅替换两河口展示值；调用方须先算完天然流量，避免改变下游累计结果。 */
+    private static void replaceLianghekouDerivedFlowWithInflow(
+            Map<String, Map<String, Map<Long, BigDecimal>>> derivedByStation,
+            String userName, String basinName, List<Integer> typeList,
+            List<String> selectedModelSchemes,
+            List<String> warnings) {
+        HFRunConSet runConSet = hfWebService.getRunconset(userName);
+        Calendar forecastBeginTime = runConSet == null ? null : runConSet.getForeBTime();
+        long forecastBeginMillis = forecastBeginTime == null
+                ? Long.MAX_VALUE : forecastBeginTime.getTimeInMillis();
+        Map<String, Map<Long, BigDecimal>> inflow = new LinkedHashMap<>();
+        HydroForecastObj forecastObj = hfWebService.forecastMap.get(userName);
+        String foreObjName = resolveSectionForeObjMap(basinName, Collections.singletonList("两河口"))
+                .getOrDefault("两河口", "两河口");
+        if (forecastObj != null) {
+            List<String> modelNames = hfWebService.getAllModelNameByForeObj(userName, foreObjName);
+            if (modelNames != null) {
+                for (String modelName : modelNames) {
+                    if (CollUtil.isNotEmpty(selectedModelSchemes) && !selectedModelSchemes.contains(modelName)) {
+                        continue;
+                    }
+                    for (Integer sequenceType : typeList) {
+                        if (sequenceType == null) continue;
+                        HFForeResCharaData charaData = forecastObj.getSingleTypeCharaData(
+                                basinName, foreObjName, modelName, "两河口", sequenceType);
+                        // 与供应商预报校正值同源，直接读成果；不依赖 isRCQCal 展示开关。
+                        Map<Long, BigDecimal> values = lianghekouForecastInflowPoints(
+                                charaData, forecastBeginMillis);
+                        if (!values.isEmpty()) {
+                            inflow.put(naturalFlowSeriesKey(modelName,
+                                    wholeRegionFlowDataSetName(sequenceType)), values);
+                        }
+                    }
+                }
+            }
+        }
+        derivedByStation.put("两河口", inflow);
+        if (inflow.isEmpty()) {
+            warnings.add("两河口没有起报时刻及其后的预报校正入库流量数据");
+        }
+    }
+
+    static Map<Long, BigDecimal> lianghekouForecastInflowPoints(
+            HFForeResCharaData charaData, long forecastBeginMillis) {
+        Map<Long, BigDecimal> values = new LinkedHashMap<>();
+        List<HFDataPoint> points = charaData == null ? null : charaData.getFlowRCDpVec();
+        if (points == null) return values;
+        for (HFDataPoint point : points) {
+            if (point == null || point.m_time == null
+                    || point.m_time.getTimeInMillis() < forecastBeginMillis) continue;
+            BigDecimal value = parseNaturalFlowValue(point.getFirstValue());
+            if (value != null) values.put(point.m_time.getTimeInMillis(), value);
+        }
+        return values;
+    }
+
+
+    private static void collectResultLeafHeaders(Object rawHeader, List<JSONObject> leaves) {
+        JSONObject header = toJsonObject(rawHeader);
+        if (header == null) {
+            return;
+        }
+        Object rawChildren = header.get("children");
+        if (rawChildren instanceof List && !((List<?>) rawChildren).isEmpty()) {
+            for (Object child : (List<?>) rawChildren) {
+                collectResultLeafHeaders(child, leaves);
+            }
+            return;
+        }
+        leaves.add(header);
+    }
+
+    private static void readYalongWholeRegionRainSeries(
+            String userName,
+            String basinName,
+            List<Integer> typeList,
+            List<String> selectedModelSchemes,
+            Set<String> targetStations,
+            Map<String, Map<String, Map<Long, BigDecimal>>> rainfallSeriesByStation,
+            List<String> warnings) {
+        HydroForecastObj forecastObj = hfWebService.forecastMap.get(userName);
+        if (forecastObj == null) {
+            warnings.add("当前用户没有已初始化的预报计算会话，无法计算组合面雨量");
+            return;
+        }
+
+        List<String> sourceStations = new ArrayList<>();
+        if (targetStations.contains("杨房沟")) {
+            sourceStations.add("孟底沟");
+            sourceStations.add("杨房沟");
+        }
+        if (targetStations.contains("锦西")) {
+            sourceStations.add("卡拉");
+            sourceStations.add("锦西");
+        }
+        Map<String, String> foreObjMap = resolveSectionForeObjMap(basinName, sourceStations);
+        for (String stationName : sourceStations) {
+            String currentForeObjName = foreObjMap.getOrDefault(stationName, stationName);
+            Map<String, Map<Long, BigDecimal>> stationSeries = new LinkedHashMap<>();
+            try {
+                List<String> modelSchemeNames = hfWebService.getAllModelNameByForeObj(
+                        userName, currentForeObjName);
+                if (modelSchemeNames == null) {
+                    modelSchemeNames = Collections.emptyList();
+                }
+                for (String modelSchemeName : modelSchemeNames) {
+                    if (CollUtil.isNotEmpty(selectedModelSchemes)
+                            && !selectedModelSchemes.contains(modelSchemeName)) {
+                        continue;
+                    }
+                    for (Integer sequenceType : typeList) {
+                        if (sequenceType == null) {
+                            continue;
+                        }
+                        HFForeResCharaData charaData = forecastObj.getSingleTypeCharaData(
+                                basinName, currentForeObjName, modelSchemeName, stationName, sequenceType);
+                        if (charaData == null || CollUtil.isEmpty(charaData.getRainDpVec())
+                                || StringUtils.isBlank(charaData.getNameRP())) {
+                            continue;
+                        }
+
+                        Map<Long, BigDecimal> values = new LinkedHashMap<>();
+                        for (HFDataPoint dataPoint : charaData.getRainDpVec()) {
+                            if (dataPoint == null || dataPoint.m_time == null) {
+                                continue;
+                            }
+                            BigDecimal value = parseNaturalFlowValue(dataPoint.getFirstValue());
+                            if (value != null) {
+                                values.put(dataPoint.m_time.getTimeInMillis(), value);
+                            }
+                        }
+                        if (!values.isEmpty()) {
+                            stationSeries.put(
+                                    naturalFlowSeriesKey(modelSchemeName, charaData.getNameRP()), values);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                warnings.add(stationName + "面雨量读取失败：" + e.getClass().getSimpleName());
+            }
+            if (stationSeries.isEmpty()) {
+                warnings.add(stationName + "没有可用于组合计算的大区间面雨量成果");
+            }
+            rainfallSeriesByStation.put(stationName, stationSeries);
+        }
+    }
+
+    /**
+     * 根据天然流量模式的新表头同步生成原页面兼容的三级表头，避免旧的“人工校正流量”表头残留。
+     */
+    private static List<List<Object>> buildDerivedFlowSpecialTableHeader(Object rawTableHeader) {
+        List<Object> firstRow = new ArrayList<>();
+        List<Object> secondRow = new ArrayList<>();
+        List<Object> thirdRow = new ArrayList<>();
+        String timeLabel = typeMap.get("时间");
+        firstRow.add(timeLabel);
+        secondRow.add(timeLabel);
+        thirdRow.add(timeLabel);
+
+        if (rawTableHeader instanceof List) {
+            for (Object rawHeader : (List<?>) rawTableHeader) {
+                JSONObject header = toJsonObject(rawHeader);
+                if (header == null || TIME_STYLE.equals(header.getString("prop"))) {
+                    continue;
+                }
+                Object rawChildren = header.get("children");
+                if (!(rawChildren instanceof List) || ((List<?>) rawChildren).isEmpty()) {
+                    continue;
+                }
+
+                JSONObject firstCell = new JSONObject();
+                firstCell.put("colspan", ((List<?>) rawChildren).size());
+                firstCell.put("label", header.getString("label"));
+                firstRow.add(firstCell);
+
+                for (Object rawChild : (List<?>) rawChildren) {
+                    JSONObject child = toJsonObject(rawChild);
+                    if (child == null) {
+                        continue;
+                    }
+                    String modelScheme = child.getString("modelSchName");
+                    if (StringUtils.isBlank(modelScheme)) {
+                        modelScheme = child.getString("modelScheme");
+                    }
+                    if (StringUtils.isBlank(modelScheme)) {
+                        modelScheme = child.getString("label");
+                    }
+                    secondRow.add(modelScheme);
+
+                    String unit = child.getString("unit");
+                    if (StringUtils.isBlank(unit)) {
+                        unit = child.getString("label");
+                    }
+                    thirdRow.add(unit);
+                }
+            }
+        }
+        return Arrays.asList(firstRow, secondRow, thirdRow);
+    }
+
+    /**
+     * 使用各预报对象已经计算完成的“大区间流量”成果，按雅砻江配置顺序逐时段累计天然流量。
+     *
+     * <p>即使调用方只查询六个业务电站，本方法也会在内部读取孟底沟和卡拉两个中间预报对象，
+     * 从而保证杨房沟、锦西及其下游电站的累计口径完整。任一上游区间缺失的时刻不按 0 补值。</p>
+     */
+    private static Map<String, Object> buildYalongNaturalFlowResult(
+            String userName,
+            String basinName,
+            List<String> requestedSectionNames,
+            List<Integer> typeList,
+            List<String> selectedModelSchemes,
+            RSTime.RSTimeType rsTimeType,
+            Map<String, Object> originalResult) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("flowType", NATURAL_FLOW_TYPE);
+        result.put("unit", StringConstant.flowUnit);
+        result.put("chartType", "line");
+
+        List<String> warnings = new ArrayList<>();
+        if (!"雅砻江流域".equals(basinName)) {
+            warnings.add("天然流量逐级累计目前只适用于雅砻江流域");
+            result.put("tableHeader", Collections.emptyList());
+            result.put("tableData", Collections.emptyList());
+            result.put("warnings", warnings);
+            return result;
+        }
+
+        List<String> requestedStations = requestedSectionNames.stream()
+                .map(FloodResults::normalizeYalongNaturalFlowStation)
+                .filter(YalongNaturalFlowCalculator.STATION_ORDER::contains)
+                .distinct()
+                .sorted(Comparator.comparingInt(YalongNaturalFlowCalculator.STATION_ORDER::indexOf))
+                .collect(Collectors.toList());
+        for (String requestedName : requestedSectionNames) {
+            String normalizedName = normalizeYalongNaturalFlowStation(requestedName);
+            if (!YalongNaturalFlowCalculator.STATION_ORDER.contains(normalizedName)) {
+                warnings.add("天然流量不支持电站：" + requestedName);
+            }
+        }
+
+        Map<String, Map<String, Map<Long, BigDecimal>>> intervalSeriesByStation = new LinkedHashMap<>();
+        Map<String, Map<String, Object>> seriesMetadata = new LinkedHashMap<>();
+        readYalongWholeRegionFlowSeries(userName, basinName, typeList, selectedModelSchemes,
+                intervalSeriesByStation, seriesMetadata, warnings);
+
+        Map<String, Map<String, Map<Long, BigDecimal>>> naturalFlowByStation =
+                YalongNaturalFlowCalculator.calculate(intervalSeriesByStation);
+        if (requestedStations.contains("两河口")) {
+            replaceLianghekouDerivedFlowWithInflow(
+                    naturalFlowByStation, userName, basinName, typeList, selectedModelSchemes, warnings);
+        }
+        List<JSONObject> tableHeader = new ArrayList<>();
+        JSONObject timeHeader = new JSONObject();
+        timeHeader.put("prop", TIME_STYLE);
+        timeHeader.put("label", typeMap.get("时间"));
+        tableHeader.add(timeHeader);
+        Map<String, JSONObject> tableRows = new LinkedHashMap<>();
+
+        for (String stationName : requestedStations) {
+            Map<String, Map<Long, BigDecimal>> stationNaturalSeries = naturalFlowByStation.get(stationName);
+            if (stationNaturalSeries == null) {
+                stationNaturalSeries = Collections.emptyMap();
+            }
+            Map<String, Object> singleStation = buildYalongDerivedFlowStationData(
+                    stationName, stationName, NATURAL_FLOW_TYPE,
+                    YalongNaturalFlowCalculator.intervalNamesThrough(stationName),
+                    stationNaturalSeries, seriesMetadata, rsTimeType, tableRows);
+
+            JSONObject stationHeader = new JSONObject();
+            stationHeader.put("stationName", stationName);
+            stationHeader.put("label", "两河口".equals(stationName)
+                    ? "两河口-入库流量" : stationName + "-天然流量");
+            stationHeader.put("children", singleStation.get("tableHeader"));
+            tableHeader.add(stationHeader);
+
+            if (((List<?>) singleStation.get("series")).isEmpty()) {
+                warnings.add(stationName + "天然流量无有效公共时刻数据");
+            }
+        }
+
+        // 天然流量图仍需配套展示供应商原成果中的面雨量。只复制面雨量字段，
+        // 不把人工校正流量等其他原表字段混入 naturalFlow.tableData。
+        mergeRainfallIntoDerivedFlowTable(
+                originalResult, requestedStations, tableRows, tableHeader, NATURAL_FLOW_TYPE);
+
+        List<JSONObject> tableData = tableRows.values().stream()
+                .sorted(Comparator.comparing(row -> {
+                    try {
+                        return DataTransferUtil.stringToCalendar(
+                                row.getString(TIME_STYLE), rsTimeType, RSTime.RSTimeFormat.LINE);
+                    } catch (Exception e) {
+                        return null;
+                    }
+                }, Comparator.nullsLast(Comparator.naturalOrder())))
+                .collect(Collectors.toList());
+
+        result.put("tableHeader", tableHeader);
+        result.put("tableData", tableData);
+        result.put("warnings", warnings);
+        return result;
+    }
+
+    /**
+     * 将供应商按配置对象输出的局部区间流量，合成为智能体使用的业务大区间流量。
+     * 杨房沟对应“两河口-孟底沟 + 孟底沟-杨房沟”，锦西对应
+     * “杨房沟-卡拉 + 卡拉-锦西”；其余业务电站直接使用自身局部区间成果。
+     */
+    private static Map<String, Object> buildYalongIntervalFlowResult(
+            String userName,
+            String basinName,
+            List<String> requestedSectionNames,
+            List<Integer> typeList,
+            List<String> selectedModelSchemes,
+            RSTime.RSTimeType rsTimeType,
+            Map<String, Object> originalResult) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("flowType", INTERVAL_FLOW_TYPE);
+        result.put("unit", StringConstant.flowUnit);
+        result.put("chartType", "line");
+
+        List<String> warnings = new ArrayList<>();
+        if (!"雅砻江流域".equals(basinName)) {
+            warnings.add("业务大区间流量合并目前只适用于雅砻江流域");
+            result.put("tableHeader", Collections.emptyList());
+            result.put("tableData", Collections.emptyList());
+            result.put("warnings", warnings);
+            return result;
+        }
+
+        List<String> requestedStations = requestedSectionNames.stream()
+                .map(FloodResults::normalizeYalongNaturalFlowStation)
+                .filter(YalongNaturalFlowCalculator.BUSINESS_STATION_ORDER::contains)
+                .distinct()
+                .sorted(Comparator.comparingInt(
+                        YalongNaturalFlowCalculator.BUSINESS_STATION_ORDER::indexOf))
+                .collect(Collectors.toList());
+        for (String requestedName : requestedSectionNames) {
+            String normalizedName = normalizeYalongNaturalFlowStation(requestedName);
+            if (!YalongNaturalFlowCalculator.BUSINESS_STATION_ORDER.contains(normalizedName)) {
+                warnings.add("区间流量不支持电站：" + requestedName);
+            }
+        }
+
+        Map<String, Map<String, Map<Long, BigDecimal>>> localIntervals = new LinkedHashMap<>();
+        Map<String, Map<String, Object>> seriesMetadata = new LinkedHashMap<>();
+        readYalongWholeRegionFlowSeries(userName, basinName, typeList, selectedModelSchemes,
+                localIntervals, seriesMetadata, warnings);
+        Map<String, Map<String, Map<Long, BigDecimal>>> businessIntervals =
+                YalongNaturalFlowCalculator.calculateBusinessIntervals(localIntervals);
+        if (requestedStations.contains("两河口")) {
+            replaceLianghekouDerivedFlowWithInflow(
+                    businessIntervals, userName, basinName, typeList, selectedModelSchemes, warnings);
+        }
+
+        List<JSONObject> tableHeader = new ArrayList<>();
+        JSONObject timeHeader = new JSONObject();
+        timeHeader.put("prop", TIME_STYLE);
+        timeHeader.put("label", typeMap.get("时间"));
+        tableHeader.add(timeHeader);
+        Map<String, JSONObject> tableRows = new LinkedHashMap<>();
+        Map<String, String> intervalNameByStation = requestedStations.stream()
+                .collect(Collectors.toMap(
+                        stationName -> stationName,
+                        YalongNaturalFlowCalculator::businessIntervalName,
+                        (first, second) -> first,
+                        LinkedHashMap::new));
+
+        for (String stationName : requestedStations) {
+            Map<String, Map<Long, BigDecimal>> stationIntervalSeries =
+                    businessIntervals.getOrDefault(stationName, Collections.emptyMap());
+            String intervalName = YalongNaturalFlowCalculator.businessIntervalName(stationName);
+            List<String> components =
+                    YalongNaturalFlowCalculator.businessIntervalComponents(stationName);
+            Map<String, Object> singleStation = buildYalongDerivedFlowStationData(
+                    stationName, intervalName, INTERVAL_FLOW_TYPE, components,
+                    stationIntervalSeries, seriesMetadata, rsTimeType, tableRows);
+
+            JSONObject stationHeader = new JSONObject();
+            stationHeader.put("stationName", stationName);
+            stationHeader.put("label", "两河口".equals(stationName)
+                    ? "两河口-入库流量" : intervalName + "-区间流量");
+            stationHeader.put("children", singleStation.get("tableHeader"));
+            tableHeader.add(stationHeader);
+
+            if (((List<?>) singleStation.get("series")).isEmpty()) {
+                warnings.add(intervalName + "区间流量无有效公共时刻数据");
+            }
+        }
+
+        mergeRainfallIntoDerivedFlowTable(
+                originalResult, requestedStations, tableRows, tableHeader, INTERVAL_FLOW_TYPE);
+        renameYalongIntervalResultStations(tableHeader, tableRows, intervalNameByStation);
+
+        List<JSONObject> tableData = tableRows.values().stream()
+                .sorted(Comparator.comparing(row -> {
+                    try {
+                        return DataTransferUtil.stringToCalendar(
+                                row.getString(TIME_STYLE), rsTimeType, RSTime.RSTimeFormat.LINE);
+                    } catch (Exception e) {
+                        return null;
+                    }
+                }, Comparator.nullsLast(Comparator.naturalOrder())))
+                .collect(Collectors.toList());
+
+        result.put("tableHeader", tableHeader);
+        result.put("tableData", tableData);
+        result.put("warnings", warnings);
+        return result;
+    }
+
+    /**
+     * 区间流量模式对外使用业务区间名，不暴露作为计算落点的下游电站名。
+     * 同步修改表头元数据和 tableData 动态字段，确保前端可直接按表头 prop 取值。
+     */
+    private static void renameYalongIntervalResultStations(
+            List<JSONObject> tableHeaders,
+            Map<String, JSONObject> tableRows,
+            Map<String, String> intervalNameByStation) {
+        for (JSONObject header : tableHeaders) {
+            renameYalongIntervalHeader(header, intervalNameByStation);
+        }
+        for (JSONObject row : tableRows.values()) {
+            Map<String, Object> renamedValues = new LinkedHashMap<>();
+            List<String> originalKeys = new ArrayList<>(row.keySet());
+            for (String originalKey : originalKeys) {
+                if (TIME_STYLE.equals(originalKey)) {
+                    continue;
+                }
+                String renamedKey = replaceStationPrefix(originalKey, intervalNameByStation);
+                if (!originalKey.equals(renamedKey)) {
+                    renamedValues.put(renamedKey, row.remove(originalKey));
+                }
+            }
+            row.putAll(renamedValues);
+        }
+    }
+
+    private static void renameYalongIntervalHeader(
+            JSONObject header,
+            Map<String, String> intervalNameByStation) {
+        String prop = header.getString("prop");
+        if (StringUtils.isNotBlank(prop) && !TIME_STYLE.equals(prop)) {
+            header.put("prop", replaceStationPrefix(prop, intervalNameByStation));
+        }
+
+        String stationName = header.getString("stationName");
+        if (intervalNameByStation.containsKey(stationName)) {
+            header.put("stationName", intervalNameByStation.get(stationName));
+        }
+
+        String label = header.getString("label");
+        if (StringUtils.isNotBlank(label) && label.endsWith("-面雨量")) {
+            header.put("label", replaceStationPrefix(label, intervalNameByStation));
+        }
+
+        Object rawChildren = header.get("children");
+        if (rawChildren instanceof List) {
+            for (Object rawChild : (List<?>) rawChildren) {
+                JSONObject child = toJsonObject(rawChild);
+                if (child != null) {
+                    renameYalongIntervalHeader(child, intervalNameByStation);
+                }
+            }
+        }
+    }
+
+    private static String replaceStationPrefix(
+            String value,
+            Map<String, String> intervalNameByStation) {
+        for (Map.Entry<String, String> entry : intervalNameByStation.entrySet()) {
+            String stationPrefix = entry.getKey() + "-";
+            if (value.startsWith(stationPrefix)) {
+                return entry.getValue() + value.substring(entry.getKey().length());
+            }
+        }
+        return value;
+    }
+
+    /**
+     * 将多站成果表中的面雨量原值按 Time 合并进派生流量表，并补齐对应表头。
+     * 这里直接复用原结果，确保雨量时间、精度、模型方案和字段名与页面单站成果一致。
+     */
+    private static void mergeRainfallIntoDerivedFlowTable(
+            Map<String, Object> originalResult,
+            List<String> requestedStations,
+            Map<String, JSONObject> derivedFlowRows,
+            List<JSONObject> derivedFlowHeaders,
+            String flowType) {
+        if (originalResult == null || CollUtil.isEmpty(requestedStations)
+                || derivedFlowRows == null || derivedFlowRows.isEmpty()) {
+            return;
+        }
+
+        Object rawHeaders = originalResult.get("tableHeader");
+        Object rawRows = originalResult.get("tableData");
+        if (!(rawHeaders instanceof List) || !(rawRows instanceof List)) {
+            return;
+        }
+
+        Map<String, List<JSONObject>> rainHeadersByStation = new LinkedHashMap<>();
+        Set<String> rainProps = new LinkedHashSet<>();
+        List<JSONObject> leafHeaders = new ArrayList<>();
+        for (Object rawHeader : (List<?>) rawHeaders) {
+            collectResultLeafHeaders(rawHeader, leafHeaders);
+        }
+        for (JSONObject child : leafHeaders) {
+            if (!"rain".equals(child.getString("type"))) {
+                continue;
+            }
+            String prop = child.getString("prop");
+            String stationName = normalizeYalongNaturalFlowStation(child.getString("stationName"));
+            if (!requestedStations.contains(stationName)) {
+                stationName = stationNameByResultProp(prop, requestedStations);
+            }
+            if (stationName == null) {
+                continue;
+            }
+            rainHeadersByStation.computeIfAbsent(stationName, key -> new ArrayList<>())
+                    .add(JSONObject.parseObject(child.toJSONString()));
+            rainProps.add(prop);
+        }
+        if (rainProps.isEmpty()) {
+            return;
+        }
+
+        for (Object rawRow : (List<?>) rawRows) {
+            JSONObject sourceRow = toJsonObject(rawRow);
+            if (sourceRow == null) {
+                continue;
+            }
+            String time = sourceRow.getString(TIME_STYLE);
+            JSONObject targetRow = derivedFlowRows.get(time);
+            if (targetRow == null) {
+                continue;
+            }
+            for (String prop : rainProps) {
+                if (sourceRow.containsKey(prop)) {
+                    targetRow.put(prop, sourceRow.get(prop));
+                }
+            }
+        }
+
+        // 表头按“时间 -> 站点面雨量 -> 站点天然流量”的顺序排列，便于前端逐站绘图。
+        Map<String, JSONObject> flowHeaderByStation = new LinkedHashMap<>();
+        JSONObject timeHeader = null;
+        for (JSONObject header : derivedFlowHeaders) {
+            if (TIME_STYLE.equals(header.getString("prop"))) {
+                timeHeader = header;
+                continue;
+            }
+            String stationName = header.getString("stationName");
+            if (StringUtils.isNotBlank(stationName)) {
+                flowHeaderByStation.put(stationName, header);
+                continue;
+            }
+            String label = header.getString("label");
+            String suffix = "-" + flowType;
+            if (label != null && label.endsWith(suffix)) {
+                flowHeaderByStation.put(label.substring(0, label.length() - suffix.length()), header);
+            }
+        }
+
+        derivedFlowHeaders.clear();
+        if (timeHeader != null) {
+            derivedFlowHeaders.add(timeHeader);
+        }
+        for (String stationName : requestedStations) {
+            List<JSONObject> stationRainHeaders = rainHeadersByStation.get(stationName);
+            if (CollUtil.isNotEmpty(stationRainHeaders)) {
+                JSONObject rainGroup = new JSONObject();
+                rainGroup.put("label", stationName + "-面雨量");
+                rainGroup.put("children", stationRainHeaders);
+                derivedFlowHeaders.add(rainGroup);
+            }
+            JSONObject flowHeader = flowHeaderByStation.get(stationName);
+            if (flowHeader != null) {
+                derivedFlowHeaders.add(flowHeader);
+            }
+        }
+    }
+
+    private static JSONObject toJsonObject(Object value) {
+        if (value instanceof JSONObject) {
+            return (JSONObject) value;
+        }
+        if (value instanceof Map) {
+            return new JSONObject((Map<String, Object>) value);
+        }
+        return null;
+    }
+
+    private static String stationNameByResultProp(String prop, List<String> stationNames) {
+        if (StringUtils.isBlank(prop)) {
+            return null;
+        }
+        for (String stationName : stationNames) {
+            if (prop.startsWith(stationName + "-")) {
+                return stationName;
+            }
+        }
+        int separatorIndex = prop.indexOf('-');
+        if (separatorIndex > 0) {
+            String normalizedPrefix = normalizeYalongNaturalFlowStation(
+                    prop.substring(0, separatorIndex));
+            if (stationNames.contains(normalizedPrefix)) {
+                return normalizedPrefix;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 直接读取供应商计算会话中的大区间流量成果。
+     *
+     * <p>{@link HFWebService#getSecForecastListMap} 是页面展示接口，会根据窗口配置中的
+     * “大区间流量”开关裁剪字段。派生流量属于后台业务计算，不能因为页面关闭该曲线就失去
+     * 计算原料，因此这里读取 {@link HFForeResCharaData#getWholeRegDpVec()} 原始成果。</p>
+     */
+    private static void readYalongWholeRegionFlowSeries(
+            String userName,
+            String basinName,
+            List<Integer> typeList,
+            List<String> selectedModelSchemes,
+            Map<String, Map<String, Map<Long, BigDecimal>>> intervalSeriesByStation,
+            Map<String, Map<String, Object>> seriesMetadata,
+            List<String> warnings) {
+        HydroForecastObj forecastObj = hfWebService.forecastMap.get(userName);
+        if (forecastObj == null) {
+            warnings.add("当前用户没有已初始化的预报计算会话");
+            for (String stationName : YalongNaturalFlowCalculator.STATION_ORDER) {
+                intervalSeriesByStation.put(stationName, Collections.emptyMap());
+            }
+            return;
+        }
+
+        Map<String, String> foreObjMap = resolveSectionForeObjMap(
+                basinName, YalongNaturalFlowCalculator.STATION_ORDER);
+        Calendar forecastBeginTime = null;
+        HFRunConSet runConSet = hfWebService.getRunconset(userName);
+        if (runConSet != null) {
+            forecastBeginTime = runConSet.getForeBTime();
+        }
+        if (forecastBeginTime == null) {
+            warnings.add("未找到当前会话的预报起始时间，无法按起报时间计算流量成果");
+        }
+        // 派生流量由预报大区间流量合并或逐级累加，只允许使用起报时刻及其后的成果。
+        // 不能使用 showBTime；它包含“前延展示时段”，会把起报前的历史区间流量混入结果。
+        final long forecastBeginMillis = forecastBeginTime == null
+                ? Long.MAX_VALUE : forecastBeginTime.getTimeInMillis();
+
+        for (String stationName : YalongNaturalFlowCalculator.STATION_ORDER) {
+            String currentForeObjName = foreObjMap.getOrDefault(stationName, stationName);
+            Map<String, Map<Long, BigDecimal>> stationSeries = new LinkedHashMap<>();
+            try {
+                List<String> modelSchemeNames = hfWebService.getAllModelNameByForeObj(
+                        userName, currentForeObjName);
+                if (modelSchemeNames == null) {
+                    modelSchemeNames = Collections.emptyList();
+                }
+                for (String modelSchemeName : modelSchemeNames) {
+                    if (CollUtil.isNotEmpty(selectedModelSchemes)
+                            && !selectedModelSchemes.contains(modelSchemeName)) {
+                        continue;
+                    }
+                    for (Integer sequenceType : typeList) {
+                        if (sequenceType == null) {
+                            continue;
+                        }
+                        HFForeResCharaData charaData = forecastObj.getSingleTypeCharaData(
+                                basinName, currentForeObjName, modelSchemeName, stationName, sequenceType);
+                        if (charaData == null || CollUtil.isEmpty(charaData.getWholeRegDpVec())) {
+                            continue;
+                        }
+
+                        String dataSetName = charaData.getNameWholeREGQ();
+                        if (StringUtils.isBlank(dataSetName)) {
+                            dataSetName = wholeRegionFlowDataSetName(sequenceType);
+                        }
+                        if (!WHOLE_REGION_FLOW_DATA_SETS.contains(dataSetName)) {
+                            continue;
+                        }
+
+                        Map<Long, BigDecimal> values = new LinkedHashMap<>();
+                        for (HFDataPoint dataPoint : charaData.getWholeRegDpVec()) {
+                            if (dataPoint == null || dataPoint.m_time == null
+                                    || dataPoint.m_time.getTimeInMillis() < forecastBeginMillis) {
+                                continue;
+                            }
+                            BigDecimal value = parseNaturalFlowValue(dataPoint.getFirstValue());
+                            if (value != null) {
+                                values.put(dataPoint.m_time.getTimeInMillis(), value);
+                            }
+                        }
+                        if (values.isEmpty()) {
+                            continue;
+                        }
+
+                        String seriesKey = naturalFlowSeriesKey(modelSchemeName, dataSetName);
+                        stationSeries.put(seriesKey, values);
+                        if (!seriesMetadata.containsKey(seriesKey)) {
+                            Map<String, Object> metadata = new LinkedHashMap<>();
+                            metadata.put("modelScheme", modelSchemeName);
+                            metadata.put("dataSetName", dataSetName);
+                            metadata.put("unit", StringConstant.flowUnit);
+                            metadata.put("type", "flow");
+                            seriesMetadata.put(seriesKey, metadata);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                warnings.add(stationName + "大区间流量读取失败：" + e.getClass().getSimpleName());
+            }
+            if (stationSeries.isEmpty()) {
+                warnings.add(stationName + "没有可用于派生流量计算的大区间流量成果");
+            }
+            intervalSeriesByStation.put(stationName, stationSeries);
+        }
+    }
+
+    private static String wholeRegionFlowDataSetName(int sequenceType) {
+        switch (sequenceType) {
+            case 1:
+                return "m_WholeRegFPAvgQCal";
+            case 2:
+                return "m_WholeRegFPMaxQCal";
+            case 3:
+                return "m_WholeRegFPMinQCal";
+            default:
+                return "m_WholeRegQCal";
+        }
+    }
+
+    private static Map<String, Object> buildYalongDerivedFlowStationData(
+            String stationName,
+            String displayName,
+            String flowType,
+            List<String> components,
+            Map<String, Map<Long, BigDecimal>> stationFlowSeries,
+            Map<String, Map<String, Object>> seriesMetadata,
+            RSTime.RSTimeType rsTimeType,
+            Map<String, JSONObject> tableRows) {
+        Map<String, Object> stationData = new LinkedHashMap<>();
+        stationData.put("chartTitle", displayName + flowType + "图");
+        stationData.put("unit", StringConstant.flowUnit);
+        stationData.put("chartType", "line");
+        stationData.put("components", components);
+        stationData.put("formula", String.join(" + ", components));
+
+        Map<String, Map<String, Map<Long, BigDecimal>>> seriesByModel = new LinkedHashMap<>();
+        for (Map.Entry<String, Map<Long, BigDecimal>> entry : stationFlowSeries.entrySet()) {
+            String modelSchemeName = naturalFlowModelScheme(entry.getKey());
+            String dataSetName = naturalFlowDataSetName(entry.getKey());
+            seriesByModel.computeIfAbsent(modelSchemeName, key -> new LinkedHashMap<>())
+                    .put(dataSetName, entry.getValue());
+        }
+
+        List<Map<String, Object>> seriesList = new ArrayList<>();
+        List<JSONObject> stationTableHeader = new ArrayList<>();
+        for (Map.Entry<String, Map<String, Map<Long, BigDecimal>>> modelEntry : seriesByModel.entrySet()) {
+            String modelSchemeName = modelEntry.getKey();
+            Map<String, Map<Long, BigDecimal>> modelSeries = modelEntry.getValue();
+            Map<Long, BigDecimal> observedSeries = modelSeries.get("m_WholeRegQCal");
+            List<String> futureDataSets = modelSeries.keySet().stream()
+                    .filter(name -> !"m_WholeRegQCal".equals(name))
+                    .collect(Collectors.toList());
+            if (futureDataSets.isEmpty() && observedSeries != null) {
+                futureDataSets = Collections.singletonList("m_WholeRegQCal");
+            }
+
+            for (String dataSetName : futureDataSets) {
+                Map<Long, BigDecimal> mergedValues = new TreeMap<>();
+                if (observedSeries != null) {
+                    mergedValues.putAll(observedSeries);
+                }
+                if (!"m_WholeRegQCal".equals(dataSetName)) {
+                    mergedValues.putAll(modelSeries.get(dataSetName));
+                }
+                if (mergedValues.isEmpty()) {
+                    continue;
+                }
+
+                String scenario = naturalFlowScenario(dataSetName);
+                String prop = stationName + "-" + flowType + "-" + modelSchemeName + "-" + scenario;
+                List<JSONObject> chartData = new ArrayList<>();
+                for (Map.Entry<Long, BigDecimal> valueEntry : mergedValues.entrySet()) {
+                    Calendar time = Calendar.getInstance();
+                    time.setTimeInMillis(valueEntry.getKey());
+                    String timeText = DataTransferUtil.CalendarToString(
+                            time, rsTimeType, RSTime.RSTimeFormat.LINE);
+                    BigDecimal value = naturalFlowScale(valueEntry.getValue());
+
+                    JSONObject point = new JSONObject();
+                    point.put("time", timeText);
+                    point.put("value", value);
+                    chartData.add(point);
+
+                    JSONObject row = tableRows.computeIfAbsent(timeText, key -> {
+                        JSONObject newRow = new JSONObject();
+                        newRow.put(TIME_STYLE, key);
+                        return newRow;
+                    });
+                    row.put(prop, value);
+                }
+
+                Map<String, Object> series = new LinkedHashMap<>();
+                series.put("name", displayName + flowType + "-" + scenario);
+                series.put("prop", prop);
+                series.put("modelScheme", modelSchemeName);
+                series.put("scenario", scenario);
+                series.put("dataSetName", dataSetName);
+                series.put("unit", naturalFlowUnit(
+                        seriesMetadata.get(naturalFlowSeriesKey(modelSchemeName, dataSetName))));
+                series.put("chartData", chartData);
+                seriesList.add(series);
+
+                JSONObject header = new JSONObject();
+                header.put("prop", prop);
+                header.put("label", modelSchemeName + "-" + scenario);
+                header.put("unit", series.get("unit"));
+                header.put("type", "flow");
+                header.put("modelScheme", modelSchemeName);
+                header.put("scenario", scenario);
+                stationTableHeader.add(header);
+            }
+        }
+
+        stationData.put("series", seriesList);
+        stationData.put("tableHeader", stationTableHeader);
+        if (seriesList.size() == 1) {
+            stationData.put("chartData", seriesList.get(0).get("chartData"));
+        }
+        return stationData;
+    }
+
+    private static String normalizeYalongNaturalFlowStation(String stationName) {
+        if (stationName == null) {
+            return null;
+        }
+        String name = stationName.trim();
+        switch (name) {
+            case "木绒":
+                return "两河口";
+            case "长海":
+                return "杨房沟";
+            case "锦屏一级":
+                return "锦西";
+            case "桐子林":
+                return "若水";
+            default:
+                return name;
+        }
+    }
+
+    private static BigDecimal parseNaturalFlowValue(Object value) {
+        if (value == null) {
+            return null;
+        }
+        String text = String.valueOf(value).trim();
+        if (text.isEmpty() || "-".equals(text) || "--".equals(text)
+                || "null".equalsIgnoreCase(text) || "nan".equalsIgnoreCase(text)) {
+            return null;
+        }
+        try {
+            BigDecimal decimal = new BigDecimal(text);
+            return decimal.compareTo(BigDecimal.valueOf(-99D)) == 0 ? null : decimal;
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static BigDecimal naturalFlowScale(BigDecimal value) {
+        return value.setScale(3, RoundingMode.HALF_UP);
+    }
+
+    private static String naturalFlowSeriesKey(String modelSchemeName, String dataSetName) {
+        return modelSchemeName + NATURAL_FLOW_SERIES_SEPARATOR + dataSetName;
+    }
+
+    private static String naturalFlowModelScheme(String seriesKey) {
+        int splitIndex = seriesKey.indexOf(NATURAL_FLOW_SERIES_SEPARATOR);
+        return splitIndex < 0 ? seriesKey : seriesKey.substring(0, splitIndex);
+    }
+
+    private static String naturalFlowDataSetName(String seriesKey) {
+        int splitIndex = seriesKey.indexOf(NATURAL_FLOW_SERIES_SEPARATOR);
+        return splitIndex < 0 ? "" : seriesKey.substring(splitIndex + NATURAL_FLOW_SERIES_SEPARATOR.length());
+    }
+
+    private static String naturalFlowScenario(String dataSetName) {
+        switch (dataSetName) {
+            case "m_WholeRegFPAvgQCal":
+                return "倾向值";
+            case "m_WholeRegFPMaxQCal":
+                return "上限值";
+            case "m_WholeRegFPMinQCal":
+                return "下限值";
+            default:
+                return "实际值";
+        }
+    }
+
+    private static Object naturalFlowUnit(Map<String, Object> metadata) {
+        if (metadata == null || metadata.get("unit") == null
+                || StringUtils.isBlank(String.valueOf(metadata.get("unit")))) {
+            return StringConstant.flowUnit;
+        }
+        return metadata.get("unit");
+    }
+
+    /**
+     * 将前端虚拟分组中的断面名称解析为供应商接口要求的真实预报对象名称。
+     *
+     * <p>优先兼容“每站一个 foreObj”的新方案；若站名不是 foreObj，则遍历该流域
+     * 各预报对象的全部断面（包含 outSection、interSection 和 firstSection）进行反查，
+     * 从而兼容“一个总出口 + 多个中间断面”的旧方案。</p>
+     */
+    private static Map<String, String> resolveSectionForeObjMap(String basinName, List<String> sectionNames) {
+        Map<String, String> result = new LinkedHashMap<>();
+        if (StringUtils.isBlank(basinName) || CollUtil.isEmpty(sectionNames)) {
+            return result;
+        }
+
+        for (String schemeName : hfWebService.getAllSchemeNameList()) {
+            List<String> basinNames = hfWebService.getAllBasinNameList(schemeName);
+            if (CollUtil.isEmpty(basinNames) || !basinNames.contains(basinName)) {
+                continue;
+            }
+
+            List<String> foreObjNames = hfWebService.getAllForeObjNameList(schemeName, basinName);
+            if (CollUtil.isEmpty(foreObjNames)) {
+                continue;
+            }
+
+            // 新方案：站名本身就是独立预报对象名，保持原有优先级。
+            for (String sectionName : sectionNames) {
+                if (!result.containsKey(sectionName) && foreObjNames.contains(sectionName)) {
+                    result.put(sectionName, sectionName);
+                }
+            }
+
+            // 旧方案：站点位于某个总预报对象的中间断面拓扑中。
+            for (String candidateForeObjName : foreObjNames) {
+                List<HFSection> allSections = HFWebService.getAllSectionByForeObj(
+                        schemeName, basinName, candidateForeObjName);
+                if (CollUtil.isEmpty(allSections)) {
+                    continue;
+                }
+                Set<String> allSectionNames = allSections.stream()
+                        .filter(Objects::nonNull)
+                        .map(HFSection::getName)
+                        .filter(Objects::nonNull)
+                        .collect(Collectors.toSet());
+                for (String sectionName : sectionNames) {
+                    if (!result.containsKey(sectionName) && allSectionNames.contains(sectionName)) {
+                        result.put(sectionName, candidateForeObjName);
+                    }
+                }
+            }
+        }
+        return result;
     }
 
     private static Double getAvgFlowByTime(String time, Map<String, Double> map, String timeType) {
@@ -1919,6 +3385,11 @@ public class FloodResults {
 
 
     public static Message selectResult(JSONObject params) {
+        String schemeTimeType = StringUtils.trimToEmpty(params.getString("schemeTimeType"));
+        if (!schemeTimeType.isEmpty() && !"全部".equals(schemeTimeType)
+                && !"小时".equals(schemeTimeType) && !"日".equals(schemeTimeType)) {
+            return new Message().error(400, "schemeTimeType 仅支持小时、日或全部");
+        }
 
         //是根据预报制作时间还是预报依据时间筛选（true为制作时间）
         boolean isYBTOrYBDT = params.getBoolean("isYBTOrYBDT");
@@ -1939,13 +3410,14 @@ public class FloodResults {
 
         List<Map<String, Object>> list = HFWebService.getFilteredResultMap(isYBTOrYBDT, bTime, eTime, ybrList, defaulttype);
 
-//        List<Map<String, Object>> list = new LinkedList<>();
-//
-//        for (Calendar calendar : map.keySet()) {
-//
-//            list.add(map.get(calendar));
-//        }
-        return new Message().ok(666, "success").addData("data", list);
+        return new Message().ok(666, "success").addData("data", filterResultSchemeTimeType(list, schemeTimeType));
+    }
+
+    static List<Map<String, Object>> filterResultSchemeTimeType(List<Map<String, Object>> rows, String type) {
+        if (StringUtils.isBlank(type) || "全部".equals(type)) return rows;
+        if (rows == null) return Collections.emptyList();
+        return rows.stream().filter(row -> row != null && type.equals(row.get("时间类型")))
+                .collect(Collectors.toList());
     }
 
 
@@ -1954,6 +3426,21 @@ public class FloodResults {
         Map<String, Object> result = new HashMap<>();
 
         Map mapTypes = JSON.parseObject(params.toJSONString());
+
+        /*
+         * 兼容外部程序只传预报员、不传预报制作时间/依据时间的详情查询。
+         * 供应商 getSingleResultMapList 会直接解析这两个时间，空字符串会抛 ParseException；
+         * 因此仅在时间缺失时，从 HFIDX 中查找该预报员最新的一组结果并补齐业务主键。
+         * 正常携带时间的前端请求不进入此分支，继续保持原有精确查询行为。
+         */
+        if (isSavedResultTimeMissing(mapTypes)) {
+            Map<String, Object> latestResultKey = getLatestSavedResultKey(mapTypes);
+            if (latestResultKey == null) {
+                return new Message().error(HttpStatus.HTTP_NOT_FOUND,
+                        "未找到该预报员可用的最新预报结果，请传入预报制作时间和预报依据时间");
+            }
+            mapTypes.putAll(latestResultKey);
+        }
 
         System.out.println("正在获取HFWebService.getSingleResultMapList数据1"+ "-----------" + Instant.now());
         List<Map<String, String>> list = HFWebService.getSingleResultMapList(mapTypes, defaulttype);
@@ -1979,6 +3466,57 @@ public class FloodResults {
         return new Message().ok(666, "success").addData("data", result);
 
 
+    }
+
+    /**
+     * 判断供应商详情查询所需的两个时间字段是否缺失。
+     */
+    private static boolean isSavedResultTimeMissing(Map<String, Object> resultMap) {
+        return isBlankMapValue(resultMap, StringConstant.ForecastMakeTimeString)
+                || isBlankMapValue(resultMap, StringConstant.ForecastBaseTimeString);
+    }
+
+    private static boolean isBlankMapValue(Map<String, Object> resultMap, String key) {
+        Object value = resultMap.get(key);
+        return value == null || StringUtils.isBlank(String.valueOf(value));
+    }
+
+    /**
+     * 查询当前预报员最新一组短期预报结果的制作时间和依据时间。
+     *
+     * <p>只取一行用于确定 YBT + YBDT + YBR 业务主键，后续详情仍统一交给供应商接口读取。
+     * FORECASTTYPE 对历史数据可能为空，因此按 0 兼容处理。</p>
+     */
+    private static Map<String, Object> getLatestSavedResultKey(Map<String, Object> requestMap) {
+        Object makerValue = requestMap.get(StringConstant.ForecastMakerString);
+        String forecastMaker = makerValue == null ? null : String.valueOf(makerValue).trim();
+        if (StringUtils.isBlank(forecastMaker)) {
+            return null;
+        }
+
+        String fields = HFIdx.strFields;
+        String sql = "SELECT " + fields
+                + " FROM (SELECT " + fields
+                + " FROM HFIDX WHERE YBR = ? AND NVL(FORECASTTYPE, 0) = 0"
+                + " ORDER BY YBT DESC, YBDT DESC) WHERE ROWNUM = 1";
+        List<HFIdx> latestRows = DBManager.executeSql(sql, HFIdx.class,
+                new Object[]{forecastMaker}, "WDS");
+        if (latestRows == null || latestRows.isEmpty()) {
+            return null;
+        }
+
+        HFIdx latest = latestRows.get(0);
+        if (latest.getYbt() == null || latest.getYbdt() == null) {
+            return null;
+        }
+
+        Map<String, Object> latestResultKey = new HashMap<>();
+        latestResultKey.put(StringConstant.ForecastMakeTimeString,
+                RSTime.transTimeToStr(latest.getYbt(), RSTime.RSTimeFormat.LINE, true));
+        latestResultKey.put(StringConstant.ForecastBaseTimeString,
+                RSTime.transTimeToStr(latest.getYbdt(), RSTime.RSTimeFormat.LINE, true));
+        latestResultKey.put(StringConstant.ForecastMakerString, latest.getYbr());
+        return latestResultKey;
     }
 
 
@@ -2082,6 +3620,11 @@ public class FloodResults {
                 fldIdStr = (String) mapTypes.get("方案描述");
             }
 
+            // 水位不单独建表，合并到对应流量成果表的最后一列。
+            if (SavedWaterLevelExport.isWaterLevel(x.get("预报结果类型"))) {
+                continue;
+            }
+
             Object[] arr = HFWebService.getSingleResultList(x, fldIdStr, defaulttype);
 
             Map<Calendar, Map<String, String>> map = (Map) arr[0];
@@ -2119,6 +3662,10 @@ public class FloodResults {
             value.put("tableHeader", tableHeader);
             value.put("tableData", tableData);
 
+            Map<String, String> waterIndex = SavedWaterLevelExport.findMatchingWater(x, list);
+            SavedWaterLevelExport.appendColumn(value, waterIndex == null ? null
+                    : SavedWaterLevelExport.read(waterIndex, fldIdStr, defaulttype));
+
             result.put(x.get("预报断面") + " - " + x.get("预报结果类型"), value);
 
         }
@@ -2138,6 +3685,7 @@ public class FloodResults {
         timeStep = null == timeStep ? 1 : timeStep;
 
         Map<Calendar, Map<HFForeObj, Map<HFSchRegion, Double>>> map = hfWebService.getHisRegionRainMap(params.getString("userName"), fanAn, timeStep);
+        if (wholeRegionMapRainfallEnabled) map = WholeRegionMapRainfall.history(map);
 
 
         List<JSONObject> tableData = new LinkedList<>();
@@ -2386,22 +3934,192 @@ public class FloodResults {
     }
 
     public static Message firstInit(JSONObject params) throws Exception {
-        hfWebService.initialize(params.getString("userName"), hWindow, hfScheme);
+        String userName = params.getString("userName");
+        hfWebService.initialize(userName, hWindow, hfScheme);
+
+        // initialize 会创建当前用户的 HydroForecastObj；开关、源列表和权重都必须在初始化后查询。
+        boolean multiSourceWeightedRainEnabled = hfWebService.isMultiSourceWeightedRainEnabled(userName);
         //根据用户获取预报降雨源
-        List<String> list = hfWebService.getAllFutureRainSource(params.getString("userName"));
+        List<String> list = hfWebService.getAllFutureRainSource(userName);
 
         //24.获取选中的预报降雨源
         //对应方法：String getSelectedRainSourceName(String userName)
         //传入参数：用户名
         //返回格式：选中的预报降雨源名称
 
-        String rainSourceName = hfWebService.getSelectedRainSourceName(params.getString("userName"));
+        String rainSourceName = hfWebService.getSelectedRainSourceName(userName);
         //获取左侧树
         JSONArray tree = getTree();
         return new Message().ok(HttpStatus.HTTP_OK, "success")
+                .addData("isMultiSourceWeightedRainEnabled", multiSourceWeightedRainEnabled)
                 .addData("rainSource", list)
                 .addData("rainSourceName", rainSourceName)
                 .addData("tree", tree);
+    }
+
+    /**
+     * 查询当前用户对应项目是否启用了多产品预报降雨加权。
+     *
+     * <p>当前供应商组件以 userName 对应的 HydroForecastObj 保存会话状态，因此页面应先调用
+     * {@code flood_first_init} 完成用户初始化。页面首次初始化可直接使用 firstInit 响应中的同名字段，
+     * 本接口用于后续按需重新查询，不会主动 initialize，避免清空用户上次成功权重。</p>
+     */
+    public static Message isMultiSourceWeightedRainEnabled(JSONObject params) {
+        String userName = params.getString("userName");
+        if (StringUtils.isBlank(userName)) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "userName不能为空");
+        }
+
+        boolean enabled = hfWebService.isMultiSourceWeightedRainEnabled(userName);
+        return new Message().ok(HttpStatus.HTTP_OK, "success")
+                .addData("isMultiSourceWeightedRainEnabled", enabled);
+    }
+
+    /**
+     * 查询当前用户可选的全部预报降雨源。
+     *
+     * <p>列表完全以供应商接口返回值为准：功能开启时由供应商追加且只追加一个“多产品加权”，
+     * 功能关闭或旧配置缺少开关时不返回该虚拟源。本方法不自行追加、不去数据库查询虚拟源。</p>
+     */
+    public static Message getAllFutureRainSource(JSONObject params) {
+        String userName = params.getString("userName");
+        if (StringUtils.isBlank(userName)) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "userName不能为空");
+        }
+
+        List<String> rainSource = hfWebService.getAllFutureRainSource(userName);
+        if (rainSource == null) {
+            rainSource = Collections.emptyList();
+        }
+        String rainSourceName = hfWebService.getSelectedRainSourceName(userName);
+        return new Message().ok(HttpStatus.HTTP_OK, "success")
+                .addData("rainSource", rainSource)
+                .addData("rainSourceName", rainSourceName);
+    }
+
+    /**
+     * 获取当前用户应该在权重弹窗中展示的权重。
+     *
+     * <p>首次使用由供应商返回全部真实源的默认等权；计算成功后返回该用户上次成功权重。
+     * 本接口只读取供应商返回的副本，不在 Spring Boot 层缓存或持久化。</p>
+     */
+    public static Message getCurrentWeightedRainWeights(JSONObject params) {
+        String userName = params.getString("userName");
+        if (StringUtils.isBlank(userName)) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "userName不能为空");
+        }
+        if (!hfWebService.isMultiSourceWeightedRainEnabled(userName)) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "当前项目未启用多产品预报降雨加权");
+        }
+
+        Map<String, Double> weights = hfWebService.getCurrentWeightedRainWeights(userName);
+        if (weights == null) {
+            weights = Collections.emptyMap();
+        }
+        return new Message().ok(HttpStatus.HTTP_OK, "success").addData("weights", weights);
+    }
+
+    /**
+     * 按前端提交的新权重重新计算多产品预报降雨。
+     *
+     * <p>校验规则与供应商约定保持一致：权重允许为 0，不允许负数、NaN 或 Infinity，
+     * 至少一个真实产品权重大于 0；不要求权重和为 1，也不会在本层自动归一化。
+     * 只有供应商计算成功后才返回最新生效权重，计算失败不会覆盖上一次成功权重。</p>
+     */
+    public static Message readWeightedRainDataBySubtype(JSONObject params) {
+        String userName = params.getString("userName");
+        String basinName = params.getString("ly");
+        if (StringUtils.isBlank(userName)) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "userName不能为空");
+        }
+        if (StringUtils.isBlank(basinName)) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "ly（流域名称）不能为空");
+        }
+        if (!hfWebService.isMultiSourceWeightedRainEnabled(userName)) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "当前项目未启用多产品预报降雨加权");
+        }
+
+        JSONObject weightObject = params.getJSONObject("weights");
+        if (weightObject == null || weightObject.isEmpty()) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "weights不能为空");
+        }
+
+        // 真实产品名称以供应商当前源列表为准，明确排除运行时虚拟源“多产品加权”。
+        List<String> allRainSources = hfWebService.getAllFutureRainSource(userName);
+        Set<String> realRainSources = allRainSources == null
+                ? Collections.emptySet()
+                : allRainSources.stream()
+                .filter(StringUtils::isNotBlank)
+                .filter(source -> !MULTI_SOURCE_WEIGHTED_RAIN_NAME.equals(source))
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+        if (realRainSources.isEmpty()) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "当前项目没有可用于加权的真实预报降雨源");
+        }
+
+        Map<String, Double> weights = new LinkedHashMap<>();
+        boolean hasPositiveWeight = false;
+        for (Map.Entry<String, Object> entry : weightObject.entrySet()) {
+            String sourceName = entry.getKey();
+            if (MULTI_SOURCE_WEIGHTED_RAIN_NAME.equals(sourceName)) {
+                return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "weights不能包含虚拟源“多产品加权”");
+            }
+            if (!realRainSources.contains(sourceName)) {
+                return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "未知的预报降雨源：" + sourceName);
+            }
+
+            Double weight = parseFiniteWeight(entry.getValue());
+            if (weight == null) {
+                return new Message().error(HttpStatus.HTTP_BAD_REQUEST,
+                        "预报降雨源“" + sourceName + "”的权重必须是有限数字");
+            }
+            if (weight < 0D) {
+                return new Message().error(HttpStatus.HTTP_BAD_REQUEST,
+                        "预报降雨源“" + sourceName + "”的权重不能为负数");
+            }
+
+            // 保留值为 0 的真实产品，并将用户原始数值直接传给供应商，不做归一化。
+            weights.put(sourceName, weight);
+            if (weight > 0D) {
+                hasPositiveWeight = true;
+            }
+        }
+
+        if (!hasPositiveWeight) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "至少一个真实预报降雨源的权重必须大于0");
+        }
+
+        final boolean calculated;
+        try {
+            calculated = hfWebService.readWeightedRainDataBySubtype(userName, basinName, weights);
+        } catch (Exception e) {
+            // 不在异常分支重新计算或回退默认权重，确保供应商保存的上一次成功权重不被覆盖。
+            return new Message().error(HttpStatus.HTTP_INTERNAL_ERROR,
+                    "多产品预报降雨加权计算异常：" + e.getMessage());
+        }
+        if (!calculated) {
+            return new Message().error(HttpStatus.HTTP_INTERNAL_ERROR,
+                    "多产品预报降雨加权计算失败，已保留上一次成功权重");
+        }
+
+        Map<String, Double> currentWeights = hfWebService.getCurrentWeightedRainWeights(userName);
+        return new Message().ok(HttpStatus.HTTP_OK, "多产品预报降雨加权计算成功")
+                .addData("rainSourceName", MULTI_SOURCE_WEIGHTED_RAIN_NAME)
+                .addData("weights", currentWeights == null ? Collections.emptyMap() : currentWeights);
+    }
+
+    /**
+     * 将 JSON 中的数字或数字文本转换为供应商所需的 Double，并拒绝 NaN、正负 Infinity 和非数字值。
+     */
+    private static Double parseFiniteWeight(Object value) {
+        if (value == null || (!(value instanceof Number) && !(value instanceof CharSequence))) {
+            return null;
+        }
+        try {
+            double weight = Double.parseDouble(String.valueOf(value).trim());
+            return Double.isNaN(weight) || Double.isInfinite(weight) ? null : weight;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private static JSONArray getTree() throws Exception {
@@ -2470,6 +4188,14 @@ public class FloodResults {
         boolean isRead = hfWebService.readRainDataBySource(userName, ly, rainSourceName);
 
         if (!isRead) {
+            if (MULTI_SOURCE_WEIGHTED_RAIN_NAME.equals(rainSourceName)) {
+                boolean enabled = hfWebService.isMultiSourceWeightedRainEnabled(userName);
+                String message = enabled
+                        ? "多产品预报降雨加权计算失败，已保留上一次成功权重"
+                        : "当前项目未启用多产品预报降雨加权";
+                return new Message().error(enabled ? HttpStatus.HTTP_INTERNAL_ERROR : HttpStatus.HTTP_BAD_REQUEST,
+                        message);
+            }
             return new Message().error(HttpStatus.HTTP_INTERNAL_ERROR, "切换降雨源失败");
         }
 
@@ -2831,7 +4557,7 @@ public class FloodResults {
 
         Map<String, Map<String, Object>> map = hfWebService.getBoundarySettingMethods(userName, falx);
         if (MapUtil.isNotEmpty(map)) {
-            formData.put("jh", map);    //3
+            formData.put("jh", BoundaryFlowInteraction.visibleMethods(map)); // 仅返回时隐藏出力计划、调度结果，原保存逻辑不变
             order.add("jh");
         }
 
@@ -3620,7 +5346,17 @@ public class FloodResults {
         //传入参数：用户名，修改数据（“time”:Calendar,"v":double,"dataType":int），时间步长
         //返回格式：修改成功返回true
 
+        if (wholeRegionMapRainfallEnabled) {
+            HydroForecastObj forecastObj = hfWebService.forecastMap.get(userName);
+            if (forecastObj == null) throw new IllegalStateException("预报会话已失效，请重新初始化后修改降雨");
+            if (timeStep <= 0) throw new IllegalArgumentException("降雨时间步长必须大于0");
+            HFScheme scheme = forecastObj.getDoc().getSchemeRef(forecastObj.getRunConSet().getSchemeType());
+            dataList = WholeRegionMapRainfall.expandEdits(dataList, scheme.initAllForeObjList());
+        }
         boolean flag = hfWebService.modifyRegionForeRainData(userName, dataList, timeStep);
+        if (wholeRegionMapRainfallEnabled && !flag) {
+            throw new IllegalStateException("大区间降雨保存失败，请检查预报会话后重试");
+        }
 
         return new Message().ok(666, "success");
     }
@@ -4223,6 +5959,7 @@ public class FloodResults {
         //返回格式：外层map的主键是时间，内层map的主键是数值的类型，map的值是对应的预报降雨值
 
         Map<Calendar, Map<HFForeObj, Map<HFSchRegion, Map<String, Double>>>> map = hfWebService.getAllRegionForeRainMap(userName, fanAn, timeStep, isMax);
+        if (wholeRegionMapRainfallEnabled) map = WholeRegionMapRainfall.forecast(map);
 
         List<JSONObject> tableData = new LinkedList<>();
 
@@ -4667,28 +6404,43 @@ public class FloodResults {
         return new Message().ok(HttpStatus.HTTP_OK, "success").addData("content", allForecastListMap);
     }
 
-    public static Message aSetOfProcesses(JSONObject params) {
+    public static synchronized Message aSetOfProcesses(JSONObject params) {
 
         String userName = params.getString("userName");
         String schemeName = params.getString("schemeName");
-        //10.默认进行预报计算、存库
-        //对应方法：boolean doDefaultForecast(String userName)
-        //传入参数：用户名
-        //返回格式：true则计算成功
+        String forecastTime = params.getString("forecastTime");
 
-        hfWebService.initialize(userName, hWindow, hfScheme);
+        if (userName == null || userName.trim().isEmpty()) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "userName不能为空");
+        }
 
         if (schemeName == null || schemeName.trim().isEmpty()) {
             return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "schemeName不能为空");
         }
 
-        boolean flag = hfWebService.doDefaultForecast(userName, Calendar.getInstance(), schemeName);
-
-        if (flag) {
-            return new Message().ok(HttpStatus.HTTP_OK, "success");
+        if (forecastTime == null || forecastTime.trim().isEmpty()) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST, "forecastTime不能为空");
         }
 
-        return new Message().error(HttpStatus.HTTP_INTERNAL_ERROR, "error");
+        // 严格校验完整时间，禁止无效日期被自动调整或缺失时间时退回当前时间。
+        if (!forecastTime.matches("[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST,
+                    "forecastTime格式错误，应为yyyy-MM-dd HH:mm:ss且为有效日期时间");
+        }
+        Calendar calendar = Calendar.getInstance();
+        SimpleDateFormat formatter = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
+        formatter.setLenient(false);
+        try {
+            calendar.setTime(formatter.parse(forecastTime));
+        } catch (ParseException e) {
+            return new Message().error(HttpStatus.HTTP_BAD_REQUEST,
+                    "forecastTime格式错误，应为yyyy-MM-dd HH:mm:ss且为有效日期时间");
+        }
+
+        // 默认进行预报计算、存库，预报时间由调用方指定，按服务器默认时区解析。
+        hfWebService.initialize(userName, hWindow, hfScheme);
+        return DefaultForecastResponse.run(hfWebService, hWindow, hfScheme,
+                userName, schemeName, calendar, defaulttype);
     }
 
     public static Message selectDataForCalculation(JSONObject params) {
@@ -4700,11 +6452,14 @@ public class FloodResults {
 
         List<JSONObject> list = JSONObject.parseArray(JSON.toJSONString(params.getJSONArray("data")), JSONObject.class);
 
+        Map<Calendar, String> observedFlow = new TreeMap<>();
         list.forEach(x -> {
 
             Set<String> set = x.keySet();
 
             Calendar time = TimeUtil.strToCalendarByFormat(x.getString(TIME_STYLE), 99);
+
+            observedFlow.put(time, x.getString("实测流量"));
 
             set.forEach(k -> {
                 if (!k.equals(TIME_STYLE) && k.indexOf("-") != -1) {
@@ -4751,7 +6506,13 @@ public class FloodResults {
         });
 
 
+        // 按时间排序，使并列峰值与新增雨峰统计统一取最早时刻。
+        forecastListMap.values().forEach(series -> series.replaceAll((key, values) -> new TreeMap<>(values)));
         List<String> dragStaticInfo = hfWebService.getDragStaticInfo(userName, forecastListMap);
+        HFRunConSet brushRun = hfWebService.getRunconset(userName);
+        boolean brushSimulation = brushRun != null
+                && brushRun.getRunMode() == HFRunConSet.HFRunMode.HisTimeSimulation;
+        dragStaticInfo = BrushRainfallStatistics.append(dragStaticInfo, forecastListMap, brushSimulation, observedFlow);
 
 
         return new Message().ok(HttpStatus.HTTP_OK, "success").addData("content", dragStaticInfo);

@@ -1,6 +1,7 @@
 package com.yr.wds.xinyidai.common.cev.flood.config;
 
 import com.nari.slsd.hydro.backend.HFAutoForeService;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Configuration;
 
@@ -23,9 +24,12 @@ public class HFAutoForeFloodService {
 
    private static HFAutoForeService HFAUTO_FORE_SERVICE;
 
+    @Value("${service.auto-forecast.log-save-rows:false}")
+    private boolean logSaveRows;
+
     @PostConstruct
     public void init() {
-        HFAUTO_FORE_SERVICE=new HFAutoForeService();
+        HFAUTO_FORE_SERVICE=new DiagnosticHFAutoForeService(logSaveRows);
         startService();
     }
 

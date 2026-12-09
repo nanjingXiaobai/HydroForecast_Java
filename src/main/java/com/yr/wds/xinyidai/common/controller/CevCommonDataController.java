@@ -1,6 +1,9 @@
 package com.yr.wds.xinyidai.common.controller;
 
 import com.alibaba.fastjson.JSONObject;
+import com.yr.wds.xinyidai.common.cev.flood.agentdata.AgentAnnualDataController;
+import com.yr.wds.xinyidai.common.cev.flood.agentdata.AgentDataController;
+import com.yr.wds.xinyidai.common.cev.flood.agentdata.AgentForecastRainfallController;
 import com.yr.wds.xinyidai.common.cev.flood.service.powerCapacityPrediction.PowerCapacityPrediction;
 import com.yr.wds.xinyidai.common.cev.flood.shortForecast.FloodForecast;
 import com.yr.wds.xinyidai.common.cev.flood.LongTerm.LongTermForecast;
@@ -23,6 +26,15 @@ public class CevCommonDataController {
 	@Autowired
 	public PowerCapacityPrediction powerCapacityPrediction;
 
+	@Autowired
+	public AgentDataController agentDataController;
+
+	@Autowired
+	public AgentForecastRainfallController agentForecastRainfallController;
+
+	@Autowired
+	public AgentAnnualDataController agentAnnualDataController;
+
 	/**
 	 * 统一数据请
 	 //     * @param condition
@@ -40,6 +52,21 @@ public class CevCommonDataController {
 		String query_flag = param_json.getString("flag");
 		JSONObject query_params = param_json.getJSONObject("queryParams");
 		Object return_json = new Object();
+
+		// 复用既有统一入口，兼容现场 Nginx 仅转发 /flood/forecast/commonData 的部署方式。
+		if ("flood_agent_data_query".equals(query_flag)) {
+			return agentDataController.query(query_params.getInteger("day"),
+					query_params.getString("name"), query_params.getString("type"));
+		}
+		if ("flood_agent_forecast_rainfall".equals(query_flag)) {
+			return agentForecastRainfallController.query(query_params.getInteger("day"),
+					query_params.getString("name"), query_params.getString("type"),
+					query_params.getString("rainSource"));
+		}
+		if ("flood_agent_annual_data_query".equals(query_flag)) {
+			return agentAnnualDataController.query(query_params.getString("name"),
+					query_params.getInteger("year"), query_params.getString("type"));
+		}
 
 //		if (!checkAuth.check("cev",query_params.getString("Authorization")cev/commonData,query_flag)) {
 //			return new Message().error(401,"没有访问权限");

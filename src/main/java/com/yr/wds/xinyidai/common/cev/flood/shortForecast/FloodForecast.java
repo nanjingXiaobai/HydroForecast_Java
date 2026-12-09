@@ -30,6 +30,18 @@ public class FloodForecast {
             case "flood_first_init":                        //打开页面
                 return_data = FloodResults.firstInit(query_params);
                 break;
+            case "flood_isMultiSourceWeightedRainEnabled": //查询当前项目是否启用多产品预报降雨加权
+                return_data = FloodResults.isMultiSourceWeightedRainEnabled(query_params);
+                break;
+            case "flood_getAllFutureRainSource":            //查询真实降雨源及运行时虚拟源
+                return_data = FloodResults.getAllFutureRainSource(query_params);
+                break;
+            case "flood_getCurrentWeightedRainWeights":     //查询当前用户默认或上次成功使用的权重
+                return_data = FloodResults.getCurrentWeightedRainWeights(query_params);
+                break;
+            case "flood_readWeightedRainDataBySubtype":     //提交新权重并重新计算多产品预报降雨
+                return_data = FloodResults.readWeightedRainDataBySubtype(query_params);
+                break;
             case "flood_default":                           //页面静态数据
                 return_data = FloodResults.defaultData(query_params);
                 break;
@@ -68,6 +80,15 @@ public class FloodForecast {
                 break;
             case "flood_getHisRegionRainMap":               //22.获取某个流域下的所有区间的面雨量历史数据
                 return_data = FloodResults.getHisRegionRainMap(query_params);
+                break;
+            case "flood_small_hydro_references":          //小水电可选参考电站
+                return_data = new SmallHydroForecastQuery(FloodResults.hfWebService).references(query_params);
+                break;
+            case "flood_small_hydro_calculate":           //按参考电站校正流量及系数派生曲线
+                return_data = new SmallHydroForecastQuery(FloodResults.hfWebService).calculate(query_params);
+                break;
+            case "flood_station_rainfall":                //当前电站所属区域的雨量站实测数据
+                return_data = new StationRainfallQuery(FloodResults.hfWebService).query(query_params);
                 break;
             case "flood_rainfall_RainData":                 //获取某一个流域指定预报方案的雨量站实测数据
                 return_data = FloodResults.getHisPreRainDataMap(query_params);
@@ -114,6 +135,15 @@ public class FloodForecast {
             case "flood_reservoirInteraction":                  //水库调度交互
                 return_data = FloodResults.reservoirInteraction(query_params);
                 break;
+            case "flood_boundaryInteraction":                   //边界流量查询，表格结构同水库交互
+                return_data = new BoundaryFlowInteraction(FloodResults.hfWebService).query(query_params);
+                break;
+            case "flood_refreshBoundaryMethod":                 //设置单个边界方法并刷新未来流量；随后调用boundaryInteraction查询
+                return_data = new BoundaryFlowInteraction(FloodResults.hfWebService).refreshMethod(query_params);
+                break;
+            case "flood_updateBoundaryInteraction":             //按预报对象、边界断面、时刻修改预报期流量
+                return_data = new BoundaryFlowInteraction(FloodResults.hfWebService).update(query_params);
+                break;
             case "flood_updateInitialWater":                    //39.水库调度交互-修改水库断面时段初水位
                 return_data = FloodResults.updateInitialWater(query_params);
                 break;
@@ -159,6 +189,18 @@ public class FloodForecast {
                 break;
             case "flood_result_information":                //根据选中的一条预报方案，展示该方案中所有预报序列的统计信息
                 return_data = FloodResults.selectInformation(query_params);
+                break;
+            case "flood_result_information_new":            //智能体专用：兼容CS保存的HFIDX/HFDATA结果，不影响原结果管理接口
+                return_data = FloodResultInformationNew.selectInformation(query_params, defaulttype);
+                break;
+            case "flood_saved_plan_all":                    // 一次读取选中已保存方案的全部断面和成果
+                return_data = new SavedForecastPlanQuery().query(query_params, defaulttype);
+                break;
+            case "flood_saved_plan_list":                   // 按存库模型方案描述列出可选成果方案
+                return_data = new SavedForecastPlanListQuery().query(query_params, defaulttype);
+                break;
+            case "flood_resultData_byTime_new":             //智能体专用：选择预报序列后继续使用CS兼容明细读取
+                return_data = FloodResultInformationNew.selectResultDataByTime(query_params, defaulttype);
                 break;
             case "flood_resultData_byTime":                 //根据选中方案的某一个预报序列返回时间序列值
                 return_data = new Message().ok(666, "success").addData("data", FloodResults.getResultDataByTime(query_params));
