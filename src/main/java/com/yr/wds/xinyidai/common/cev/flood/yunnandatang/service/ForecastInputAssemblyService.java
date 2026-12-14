@@ -186,9 +186,17 @@ public class ForecastInputAssemblyService {
             Calendar end = parseRequired(input.getForecastEndTime(), "forecastEndTime");
             List<GfsForecastRainValue> rain = repository.queryLatestGfsRain(profile.getForecastRegionId(),
                     profile.getForecastSubtype(), issue, begin, end);
+            java.time.LocalDate first = begin.toInstant().atZone(zone).toLocalDate();
+            java.time.LocalDate last = end.toInstant().atZone(zone).toLocalDate();
+            // 同一次查询、同一发布批次。原字段保留倾向值，兼容旧客户端。
             input.setForecastRainfall(TankDailyForecastService.dailyRain(rain, profile.getForecastRegionId(),
-                    profile.getForecastSubtype(), begin.toInstant().atZone(zone).toLocalDate(),
-                    end.toInstant().atZone(zone).toLocalDate(), true));
+                    profile.getForecastSubtype(), first, last, true));
+            Map<String, ForecastContracts.RainfallResponse> bounds = new LinkedHashMap<>();
+            for (String field : new String[]{"MAXPRE", "MINPRE"}) {
+                bounds.put(field, TankDailyForecastService.dailyRain(rain, profile.getForecastRegionId(),
+                        profile.getForecastSubtype(), first, last, true, field));
+            }
+            input.setRainfallBounds(bounds);
             ForecastMissingValues.normalize(input, "TANK_MODEL");
         }
         return inputs;

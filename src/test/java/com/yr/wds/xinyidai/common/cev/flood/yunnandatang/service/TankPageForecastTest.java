@@ -35,12 +35,21 @@ class TankPageForecastTest {
   ForecastSourceDataRepository repo=mock(ForecastSourceDataRepository.class);
   when(repo.queryHistoryValues(anyList(),any(),any(),anyString())).thenReturn(Collections.emptyList());
   when(repo.queryLatestGfsRain(anyString(),eq(10051),any(),any(),any())).thenAnswer(call->{
-   GfsForecastRainValue row=new GfsForecastRainValue();row.setDataTime(call.getArgument(3));row.setAveragePrecipitation(0D);return Arrays.asList(row);
+   GfsForecastRainValue row=new GfsForecastRainValue();row.setDataTime(call.getArgument(3));row.setAveragePrecipitation(0D);row.setMaximumPrecipitation(10.6D);row.setMinimumPrecipitation(0D);return Arrays.asList(row);
   });
   ForecastInputAssemblyService service=new ForecastInputAssemblyService(registry,repo,null);
   InputQueryRequest q=new InputQueryRequest();q.setForecastTime("2026-11-05 00:00:00");q.setForecastBeginTime("2026-11-05 00:00:00");q.setForecastEndTime("2026-11-05 23:59:59");
   List<InputResponse> inputs=service.assembleTankGroupWithForecast(q);assertEquals(4,inputs.size());
   for(InputResponse input:inputs){assertEquals("2025-12-01 00:00:00",input.getHistoryBeginTime());assertEquals(0D,input.getForecastRainfall().getValues().get(0).getValue());assertEquals("WEA_GFSFORRAIN.AVERPRE",input.getForecastRainfall().getValues().get(0).getSource());}
+  for (InputResponse input : inputs) {
+   RainfallResponse upper = input.getRainfallBounds().get("MAXPRE");
+   RainfallResponse lower = input.getRainfallBounds().get("MINPRE");
+   assertEquals(10.6D, upper.getValues().get(0).getValue());
+   assertEquals("WEA_GFSFORRAIN.MAXPRE", upper.getValues().get(0).getSource());
+   assertEquals(0D, lower.getValues().get(0).getValue());
+   assertEquals("WEA_GFSFORRAIN.MINPRE", lower.getValues().get(0).getSource());
+   assertEquals("AVERPRE", input.getForecastRainfall().getValueField());
+  }
   java.lang.reflect.Method rainfallMethod=ForecastCalculationService.class.getDeclaredMethod("tankAnnualRainfall",InputResponse.class,StationDefinition.class);
   rainfallMethod.setAccessible(true);
   for (InputResponse input : inputs) {
@@ -66,6 +75,10 @@ class TankPageForecastTest {
   assertEquals("2025-11-30 00:00:00",out.getValues().get(0).getTime());assertEquals(88D,out.getValues().get(0).getValue());
   when(repo.queryLatestGfsRain(anyString(),eq(10051),any(),any(),any())).thenReturn(Collections.emptyList());
   for (InputResponse missing : service.assembleTankGroupWithForecast(q)) {
+   for (RainfallResponse bound : missing.getRainfallBounds().values()) {
+    assertEquals(0D, bound.getValues().get(0).getValue());
+    assertEquals("DEFAULT_ZERO", bound.getValues().get(0).getSource());
+   }
    if ("TANK_JIANGBIN_UPSTREAM".equals(missing.getStationCode())) {
     assertEquals(0D, missing.getForecastRainfall().getValues().get(0).getValue());
     continue;

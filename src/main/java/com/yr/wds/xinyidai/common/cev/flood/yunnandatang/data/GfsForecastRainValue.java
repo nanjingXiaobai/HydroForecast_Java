@@ -8,7 +8,8 @@ public class GfsForecastRainValue {
     private Calendar forecastIssueTime;
     private Calendar dataTime;
     private Integer timeSpan;
-    /** 模型统一使用 WEA_GFSFORRAIN.AVERPRE，不开放取值字段配置。 */
+    private Double maximumPrecipitation;
+    private Double minimumPrecipitation;
     private Double averagePrecipitation;
     private String description;
     private Integer subtype;
@@ -21,6 +22,10 @@ public class GfsForecastRainValue {
     public void setDataTime(Calendar dataTime) { this.dataTime = dataTime; }
     public Integer getTimeSpan() { return timeSpan; }
     public void setTimeSpan(Integer timeSpan) { this.timeSpan = timeSpan; }
+    public Double getMaximumPrecipitation() { return maximumPrecipitation; }
+    public void setMaximumPrecipitation(Double value) { maximumPrecipitation = value; }
+    public Double getMinimumPrecipitation() { return minimumPrecipitation; }
+    public void setMinimumPrecipitation(Double value) { minimumPrecipitation = value; }
     public Double getAveragePrecipitation() { return averagePrecipitation; }
     public void setAveragePrecipitation(Double averagePrecipitation) { this.averagePrecipitation = averagePrecipitation; }
     public String getDescription() { return description; }

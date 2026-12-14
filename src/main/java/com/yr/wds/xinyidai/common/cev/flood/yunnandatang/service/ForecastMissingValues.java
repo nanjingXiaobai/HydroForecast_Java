@@ -24,6 +24,11 @@ final class ForecastMissingValues {
         }
         if (input.getForecastRainfall() == null) input.setForecastRainfall(new RainfallResponse());
         fill(input.getForecastRainfall().getValues(), forecast, end, hourly);
+        if (input.getRainfallBounds() != null) {
+            for (RainfallResponse bound : input.getRainfallBounds().values()) {
+                fill(bound.getValues(), forecast, end, hourly);
+            }
+        }
     }
     private static void fill(List<ValuePoint> points, LocalDateTime begin, LocalDateTime end, boolean hourly) {
         Map<String, ValuePoint> byTime = new HashMap<>();

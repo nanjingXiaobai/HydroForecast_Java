@@ -135,24 +135,35 @@ public class TankDailyForecastService {
 
     static RainfallResponse dailyRain(List<GfsForecastRainValue> rows,String region,int subtype,
                                       LocalDate begin,LocalDate end, boolean allowMissing) {
+        return dailyRain(rows, region, subtype, begin, end, allowMissing, "AVERPRE");
+    }
+
+    static RainfallResponse dailyRain(List<GfsForecastRainValue> rows, String region, int subtype,
+                                      LocalDate begin, LocalDate end, boolean allowMissing, String field) {
         Map<LocalDate,Double> days=new TreeMap<LocalDate,Double>();
         for (GfsForecastRainValue row:rows) {
             if(row.getDataTime()==null) throw new StationModelConfigException("WEA雨量缺少BTIME: "+region);
             LocalDate day=row.getDataTime().toInstant().atZone(ZONE).toLocalDate();
-            Double value=row.getAveragePrecipitation();
-            if (allowMissing && value == null) continue;
+            Double value;
+            switch (field) {
+                case "MAXPRE": value = row.getMaximumPrecipitation(); break;
+                case "AVERPRE": value = row.getAveragePrecipitation(); break;
+                case "MINPRE": value = row.getMinimumPrecipitation(); break;
+                default: throw new IllegalArgumentException("未知降雨字段 " + field);
+            }
+            if (allowMissing && (value == null || value == -99D)) continue;
             if(day.isBefore(begin)||day.isAfter(end)||value==null||!Double.isFinite(value)||value<0)
                 throw new StationModelConfigException("WEA日雨量无效: "+region+"/"+day);
             // 10051按日值读取；多条时段数据不可未经确认直接求和。
             if(days.put(day,value)!=null)
                 throw new StationModelConfigException("WEA同一天存在多条雨量，请核对日值: "+region+"/"+day);
         }
-        RainfallResponse rain=new RainfallResponse(); rain.setRegionId(region); rain.setSubtype(subtype);
+        RainfallResponse rain=new RainfallResponse(); rain.setRegionId(region); rain.setSubtype(subtype); rain.setValueField(field);
         for(LocalDate day=begin; !day.isAfter(end); day=day.plusDays(1)) {
             if(!allowMissing && !days.containsKey(day)) throw new StationModelConfigException("WEA缺少预报日雨量: "+region+"/"+day);
             ValuePoint point=new ValuePoint(); point.setTime(day+" 00:00:00");
             point.setValue(days.get(day)); point.setOriginalValue(days.get(day));
-            point.setSource(days.containsKey(day) ? "WEA_GFSFORRAIN.AVERPRE" : "MISSING");
+            point.setSource(days.containsKey(day) ? "WEA_GFSFORRAIN." + field : "MISSING");
             point.setEditable(true); point.setManuallyModified(false); rain.getValues().add(point);
         }
         return rain;

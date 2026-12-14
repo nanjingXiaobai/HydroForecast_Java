@@ -113,6 +113,9 @@ public final class ForecastContracts {
         private String forecastEndTime;
         private List<SeriesResponse> series = new ArrayList<SeriesResponse>();
         private RainfallResponse forecastRainfall;
+        private Map<String, RainfallResponse> rainfallBounds;
+        public Map<String, RainfallResponse> getRainfallBounds() { return rainfallBounds; }
+        public void setRainfallBounds(Map<String, RainfallResponse> bounds) { rainfallBounds = bounds; }
         private Map<String, Object> modelParameters = new LinkedHashMap<String, Object>();
 
         public String getStationCode() { return stationCode; }
