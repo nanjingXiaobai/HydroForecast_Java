@@ -33,10 +33,12 @@ final class ThiessenPreview {
     ObjectNode basinLayer(ThiessenCatalog catalog, String type) throws IOException {
         if (catalog.basin == null) throw new IllegalArgumentException("缺少流域边界");
         Set<String> ids = catalog.basinStations.get(type);
-        if (ids == null || ids.isEmpty()) throw new IllegalArgumentException("当前方案没有匹配地图的有效雨量站");
+        boolean useMap = ids == null || ids.isEmpty();
+        if (useMap) ids = catalog.stations.keySet();
         ObjectNode result = calculate(catalog, catalog.basin, new ArrayList<>(ids));
         if (result.path("requiresReview").asBoolean()) throw new IllegalStateException("流域边界修复需要核对");
         ObjectNode layer = (ObjectNode) result.get("geojson");
+        layer.put("selectionSource", useMap ? "map" : "scheme");
         layer.put("scope", "basin").put("schemeType", type).put("stationCount", ids.size()).put("mapVersion", catalog.mapVersion);
         ArrayNode faces = (ArrayNode) layer.get("features");
         for (int i = faces.size() - 1; i >= 0; i--) {
@@ -68,13 +70,15 @@ final class ThiessenPreview {
         }
         LocalProjection projection = new LocalProjection(boundary.getCentroid().getCoordinate());
         Geometry projected = projection.project(boundary);
-        // 全流域边界中相接的细小折线在投影后可能相交，仅修复显示副本。
-        if (region == catalog.basin && !projected.isValid()) {
+        // 区间和全流域的相接折线在投影后可能相交，只允许极小面积差。
+        boolean projectionRepaired = !projected.isValid();
+        if (projectionRepaired) {
             double original = projected.getArea();
             projected = GeometryFixer.fix(projected);
             if (!(projected instanceof Polygonal) || Math.abs(original - projected.getArea()) > original * 1e-8) {
-                throw new IllegalArgumentException("流域投影边界修复面积偏差过大");
+                throw new IllegalArgumentException("投影边界修复面积偏差过大：" + region.name);
             }
+            warnings.add("已修复投影后的边界相交：" + region.name);
         }
         double area = projected.getArea();
         if (!projected.isValid() || !(area > 0 && Double.isFinite(area))) {
@@ -118,7 +122,7 @@ final class ThiessenPreview {
         result.put("regionId", region.id).put("regionName", region.name).put("regionAreaKm2", area / 1e6)
                 .put("stationCount", ids.size()).put("weightSum", partition.weightSum)
                 .put("algorithm", partition.algorithm).put("algorithmVersion", VERSION).put("strategy", options.strategy())
-                .put("projection", projection.parameters).put("geometryRepaired", error != null)
+                .put("projectionRepair", projectionRepaired).put("projection", projection.parameters).put("geometryRepaired", error != null)
                 .put("requiresReview", review).put("validationPassed", true)
                 .put("mapVersion", catalog.mapVersion).put("associationVersion", catalog.associationVersion);
         result.set("diagnostics", mapper.valueToTree(partition));

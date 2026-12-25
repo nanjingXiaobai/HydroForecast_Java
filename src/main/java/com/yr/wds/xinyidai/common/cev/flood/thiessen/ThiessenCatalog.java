@@ -45,6 +45,7 @@ final class ThiessenCatalog {
     final Map<String, Feature> regions = new LinkedHashMap<>();
     final Map<String, Set<String>> basinStations = new HashMap<>();
     final Map<String, Feature> stations = new LinkedHashMap<>();
+    private final String defaultType;
     final Map<String, Set<String>> defaults = new LinkedHashMap<>();
     final Map<String, Map<String, Double>> referenceWeights = new HashMap<>();
     final Map<String, String> areaPoints = new HashMap<>();
@@ -54,10 +55,6 @@ final class ThiessenCatalog {
     final String associationVersion;
 
     ThiessenCatalog(ObjectMapper mapper, Path map, Path scheme, Path window, String timeType) throws Exception {
-        this(mapper, map, scheme, window, timeType, scheme);
-    }
-
-    ThiessenCatalog(ObjectMapper mapper, Path map, Path scheme, Path window, String timeType, Path observationScheme) throws Exception {
         byte[] json = Files.readAllBytes(map);
         mapVersion = DigestUtils.md5DigestAsHex(json);
         GeoJsonReader reader = new GeoJsonReader();
@@ -104,7 +101,7 @@ final class ThiessenCatalog {
         }
         if (regions.isEmpty() || stations.isEmpty()) throw new IllegalArgumentException("缺少区域或雨量站");
         byte[] xml = Files.readAllBytes(scheme);
-        associationVersion = timeType + "-" + DigestUtils.md5DigestAsHex(xml);
+
         // 工程内旧版 Xerces 缺少 setFeature，限定此处使用 JDK 8 自带的解析器。
         DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance(
                 "com.sun.org.apache.xerces.internal.jaxp.DocumentBuilderFactoryImpl", null);
@@ -124,9 +121,7 @@ final class ThiessenCatalog {
         }
         Element root = factory.newDocumentBuilder().parse(new ByteArrayInputStream(xml)).getDocumentElement();
         // 实况全流域按方案配置取站，不按某一时次是否有雨量过滤。
-        Element observed = observationScheme.equals(scheme) ? root
-                : factory.newDocumentBuilder().parse(observationScheme.toFile()).getDocumentElement();
-        for (Element selected : children(observed, "scheme")) {
+        for (Element selected : children(root, "scheme")) {
             String type = value(selected, "timeType");
             if (!"RSDay".equals(type) && !"RSHour".equals(type)) continue;
             Set<String> ids = basinStations.computeIfAbsent("RSDay".equals(type) ? "day" : "hour",
@@ -153,13 +148,19 @@ final class ThiessenCatalog {
                 }
             }
         }
+        if (basinStations.isEmpty()) throw new IllegalArgumentException("找不到日或小时预报方案");
+        String preferred = "RSDay".equals(timeType) ? "day" : "hour";
+        defaultType = basinStations.containsKey(preferred) ? preferred : basinStations.keySet().iterator().next();
+        associationVersion = defaultType + "-" + DigestUtils.md5DigestAsHex(xml);
         for (Element selected : children(root, "scheme")) {
-            if (!timeType.equals(value(selected, "timeType"))) continue;
+            String step = value(selected, "timeType");
+            if (!"RSDay".equals(step) && !"RSHour".equals(step)) continue;
+            String type = "RSDay".equals(step) ? "day" : "hour";
             NodeList gauges = selected.getElementsByTagName("preStation");
             for (int i = 0; i < gauges.getLength(); i++) {
                 Element gauge = (Element) gauges.item(i);
                 String point = value(gauge, "preStaId");
-                if (point.matches("[0-9]+")) stationPoints.put(value(gauge, "preStaSenid"), point);
+                if (type.equals(defaultType) && point.matches("[0-9]+")) stationPoints.put(value(gauge, "preStaSenid"), point);
             }
             NodeList nodes = selected.getElementsByTagName("region");
             for (int i = 0; i < nodes.getLength(); i++) {
@@ -169,10 +170,10 @@ final class ThiessenCatalog {
                 Element section = (Element) region.getParentNode();
                 String sectionId = value(section, "interSecId");
                 if (sectionId.isEmpty()) sectionId = value(section, "outSecId");
-                if (sectionId.matches("[0-9]+")) {
+                if (type.equals(defaultType) && sectionId.matches("[0-9]+")) {
                     areaPoints.put(id, Long.toString(Math.addExact(Long.parseLong(sectionId), 5000L)));
                 }
-                Set<String> ids = defaults.computeIfAbsent(id, key -> new LinkedHashSet<>());
+                Set<String> ids = defaults.computeIfAbsent(type + "/" + id, key -> new LinkedHashSet<>());
                 for (Element unit : children(region, "unit")) {
                     if (!Boolean.parseBoolean(value(unit, "valid"))) continue;
                     for (Element station : children(unit, "preStation")) {
@@ -182,9 +183,12 @@ final class ThiessenCatalog {
                     }
                 }
             }
-            return;
         }
-        throw new IllegalArgumentException("找不到预报方案：" + timeType);
+    }
+
+    Set<String> defaultStations(String type, String regionId) {
+        String step = type != null && basinStations.containsKey(type) ? type : defaultType;
+        return defaults.getOrDefault(step + "/" + regionId, Collections.emptySet());
     }
 
     // 只有一个有效单元，且原配置自身闭合时，才有无歧义的区域参考权重。

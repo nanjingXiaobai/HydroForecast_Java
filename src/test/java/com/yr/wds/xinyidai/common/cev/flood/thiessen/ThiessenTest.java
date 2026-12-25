@@ -24,9 +24,70 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class ThiessenTest {
+    // 现场文件只在本地验收时传入，不随应用包发布。
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "thiessen.lishui", matches = ".+")
+    void lishuiDailySite() throws Exception {
+        Path root = Paths.get(System.getProperty("thiessen.lishui"));
+        String id = "LiShui";
+        ThiessenController api = new ThiessenController(new ObjectMapper(), ThiessenMapAvailable.discover(root),
+                root.resolve("HFSchemeConf.xml").toString(), "RSHour", root.resolve("HFWindowConf.xml").toString());
+        assertTrue(api.maps().contains(id));
+        assertThrows(ResponseStatusException.class, () -> api.regions("../LiShui", null));
+        JsonNode regions = api.regions(id, null);
+        assertEquals(24, regions.get("regions").size());
+        JsonNode day = api.layer(id, "day");
+        assertEquals("map", day.path("selectionSource").asText());
+        assertEquals(270, day.path("features").size());
+        int counts = 0;
+        for (JsonNode region : regions.get("regions")) {
+            ThiessenController.PreviewRequest req = new ThiessenController.PreviewRequest();
+            req.mapId = id;
+            req.regionId = region.get("id").asText();
+            req.mapVersion = regions.get("mapVersion").asText();
+            JsonNode data = api.stationList(req.regionId, id, req.mapVersion, "day");
+            assertEquals("geometry", data.path("selectionSource").asText());
+            assertEquals(270, data.get("candidates").size());
+            req.associationVersion = data.get("associationVersion").asText();
+            req.stationIds = new ArrayList<>();
+            data.get("stationIds").forEach(s -> req.stationIds.add(s.asText()));
+            for (JsonNode candidate : data.get("candidates")) {
+                assertEquals(candidate.get("insideRegion").asBoolean(), req.stationIds.contains(candidate.get("id").asText()));
+            }
+            if (req.stationIds.isEmpty()) continue;
+            JsonNode result = api.preview(req, new MockHttpServletRequest());
+            assertEquals(1, result.get("weightSum").asDouble(), 1e-8);
+            counts++;
+        }
+        System.out.println("LiShui calculated regions=" + counts);
+        assertEquals(22, counts);
+    }
+
+    @Test
+    void onlyForecastMapEnablesThiessen(@TempDir Path root) throws Exception {
+        Path map = root.resolve(ThiessenMapAvailable.DIRECTORY).resolve("AnotherSite.json");
+        Path old = root.resolve("BOOT-INF/classes/static/json/mapJson/wujiangChongqing.json");
+        Files.createDirectories(old.getParent());
+        Files.createFile(old);
+        assertFalse(ThiessenMapAvailable.readable(map));
+        Files.createDirectories(map.getParent());
+        Files.copy(Paths.get("src/test/resources/thiessen/wujiangChongqing.json"), map);
+        assertTrue(ThiessenMapAvailable.readable(map));
+        Files.write(map.resolveSibling("stationForecastProcess.json"), "{}".getBytes(StandardCharsets.UTF_8));
+        assertEquals(Collections.singletonMap("AnotherSite", map), ThiessenMapAvailable.discover(map.getParent()));
+        ThiessenController api = new ThiessenController(new ObjectMapper(), map.toString(),
+                "src/test/resources/thiessen/HFSchemeConf.xml", "wujiangChongqing", "RSHour",
+                "src/test/resources/thiessen/HFWindowConf.xml");
+        assertTrue(api.regions("wujiangChongqing", null).get("regions").size() > 0);
+        Files.move(map.getParent(), root.resolve("offline"));
+        ResponseStatusException failure = assertThrows(ResponseStatusException.class,
+                () -> api.regions("wujiangChongqing", null));
+        assertEquals(404, failure.getStatus().value());
+    }
+
     @Test
     void rainfallTimeAndStationMapping() throws Exception {
-        Path files = Paths.get("conf/forecast/thiessen");
+        Path files = Paths.get("src/test/resources/thiessen");
         ThiessenCatalog catalog = new ThiessenCatalog(new ObjectMapper(), files.resolve("wujiangChongqing.json"),
                 files.resolve("HFSchemeConf.xml"), files.resolve("HFWindowConf.xml"), "RSHour");
         assertEquals("216001", catalog.areaPoints.get("21100101"));
@@ -55,7 +116,7 @@ class ThiessenTest {
 
     @Test
     void wujiangWeightsKeepMeasuredRegionSeparate() throws Exception {
-        Path files = Paths.get("conf/forecast/thiessen");
+        Path files = Paths.get("src/test/resources/thiessen");
         ThiessenCatalog catalog = new ThiessenCatalog(new ObjectMapper(), files.resolve("wujiangChongqing.json"),
                 files.resolve("HFSchemeConf.xml"), files.resolve("HFWindowConf.xml"), "RSHour");
         Map<String, Double> weights = catalog.referenceWeights.get("hour/21100101");
@@ -99,7 +160,7 @@ class ThiessenTest {
 
     @Test
     void stationLookupKeepsMapIdentityAndUsesConfiguredNumericPoint() throws Exception {
-        Path files = Paths.get("conf/forecast/thiessen");
+        Path files = Paths.get("src/test/resources/thiessen");
         ThiessenCatalog catalog = new ThiessenCatalog(new ObjectMapper(), files.resolve("wujiangChongqing.json"),
                 files.resolve("HFSchemeConf.xml"), files.resolve("HFWindowConf.xml"), "RSHour");
         String id = "123.M12000";
@@ -175,7 +236,7 @@ class ThiessenTest {
                 + unit + unit + "</region></scheme></foreSchemeSet>";
         Files.write(scheme, xml.getBytes(StandardCharsets.UTF_8));
         MockMvc http = MockMvcBuilders.standaloneSetup(new ThiessenController(mapper, map.toString(),
-                scheme.toString(), "test", "RSHour", "conf/forecast/thiessen/HFWindowConf.xml")).build();
+                scheme.toString(), "test", "RSHour", "src/test/resources/thiessen/HFWindowConf.xml")).build();
         String base = "/api/gis/thiessen";
         String regions = http.perform(get(base + "/regions").param("mapId", "test"))
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
@@ -214,15 +275,16 @@ class ThiessenTest {
     @Test
     void tengzigouReference() throws Exception {
         MockHttpServletRequest http = new MockHttpServletRequest();
-        ThiessenController controller = new ThiessenController(new ObjectMapper(), "conf/forecast/thiessen/wujiangChongqing.json",
-                "conf/forecast/thiessen/HFSchemeConf.xml", "wujiangChongqing", "RSHour",
-                "conf/forecast/thiessen/HFWindowConf.xml");
+        ThiessenController controller = new ThiessenController(new ObjectMapper(), "src/test/resources/thiessen/wujiangChongqing.json",
+                "src/test/resources/thiessen/HFSchemeConf.xml", "wujiangChongqing", "RSHour",
+                "src/test/resources/thiessen/HFWindowConf.xml");
         ThiessenController.PreviewRequest request = new ThiessenController.PreviewRequest();
         request.mapId = "wujiangChongqing";
         request.regionId = "21100101";
         JsonNode regions = controller.regions(request.mapId, null);
         request.mapVersion = regions.get("mapVersion").asText();
         JsonNode stations = controller.stations(request.regionId, request.mapId, request.mapVersion);
+        assertEquals("scheme", stations.path("selectionSource").asText());
         assertEquals(5, stations.get("stationIds").size());
         assertEquals(87, stations.get("candidates").size());
         assertEquals(5, stations.at("/referenceWeights/hour").size());
@@ -332,7 +394,7 @@ class ThiessenTest {
     @Test
     void staleAlgorithmAndSchemeCannotBeReused(@TempDir Path dir) throws Exception {
         ObjectMapper mapper = new ObjectMapper();
-        Path files = Paths.get("conf/forecast/thiessen");
+        Path files = Paths.get("src/test/resources/thiessen");
         Path scheme = Files.write(dir.resolve("scheme.xml"), Files.readAllBytes(files.resolve("HFSchemeConf.xml")));
         ThiessenController api = new ThiessenController(mapper, files.resolve("wujiangChongqing.json").toString(),
                 scheme.toString(), "map", "RSHour", files.resolve("HFWindowConf.xml").toString());

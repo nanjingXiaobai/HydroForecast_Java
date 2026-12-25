@@ -7,7 +7,7 @@ public class ThiessenOptions {
     boolean wujiangHistory;
     public void setWujiangHistory(boolean enabled) { wujiangHistory = enabled; }
 
-    int maxStations = 200, maxVertices = 500000, maxPreviews = 256, previewSeconds = 1800;
+    int maxStations = 500, maxVertices = 500000, maxPreviews = 256, previewSeconds = 1800;
     int concurrency = 2, timeoutSeconds = 30, maxRequestBytes = 65536;
     double nearMeters = 1, lineMeters = 0.01, repairRatio = 0.001;
 

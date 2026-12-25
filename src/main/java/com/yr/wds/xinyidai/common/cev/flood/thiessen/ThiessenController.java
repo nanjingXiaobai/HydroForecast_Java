@@ -21,6 +21,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.beans.factory.annotation.Autowired;
 
+@org.springframework.context.annotation.Conditional(ThiessenMapAvailable.class)
 @EnableConfigurationProperties(ThiessenOptions.class)
 @RestController
 @RequestMapping("/api/gis/thiessen")
@@ -63,51 +64,65 @@ public class ThiessenController {
     }
 
     private final ObjectMapper mapper;
-    private final Path map;
+    private final Map<String, Path> maps;
     private final Path scheme;
-    private Path observationScheme;
-
-    @Value("${thiessen.observation-scheme-file:conf/forecast/HFSchemeConf.xml}")
-    void setObservationScheme(String path) { observationScheme = Paths.get(path); }
     private final Path window;
-    private final String mapId;
     private final String timeType;
     private ThiessenCatalog cached;
     private List<Object> loadedVersion;
     // 仅为旧雨量对比接口保留限时权重，不缓存图形，不写磁盘。
     private final Map<String, ObjectNode> previews = new LinkedHashMap<>();
 
+    @Autowired
     public ThiessenController(ObjectMapper mapper,
-            @Value("${thiessen.map-file:conf/forecast/thiessen/wujiangChongqing.json}") String mapFile,
-            @Value("${thiessen.scheme-file:conf/forecast/thiessen/HFSchemeConf.xml}") String schemeFile,
-            @Value("${thiessen.map-id:wujiangChongqing}") String mapId,
+            @Value("${thiessen.scheme-file:conf/forecast/HFSchemeConf.xml}") String schemeFile,
             @Value("${thiessen.time-type:RSHour}") String timeType,
-            @Value("${thiessen.window-file:conf/forecast/thiessen/HFWindowConf.xml}") String windowFile) {
-        this.mapper = mapper;
-        this.map = Paths.get(mapFile);
-        this.scheme = Paths.get(schemeFile);
-        this.observationScheme = this.scheme;
-        this.window = Paths.get(windowFile);
-        this.mapId = mapId;
-        this.timeType = timeType;
-        if (!mapId.matches("[a-zA-Z0-9_-]+")) throw new IllegalArgumentException("地图编号无效");
+            @Value("${thiessen.window-file:conf/forecast/HFWindowConf.xml}") String windowFile) {
+        this(mapper, ThiessenMapAvailable.discover(ThiessenMapAvailable.DIRECTORY), schemeFile, timeType, windowFile);
     }
 
-    private List<Object> version() throws java.io.IOException {
-        BasicFileAttributes a = Files.readAttributes(map, BasicFileAttributes.class);
-        BasicFileAttributes b = Files.readAttributes(scheme, BasicFileAttributes.class);
-        BasicFileAttributes obs = Files.readAttributes(observationScheme, BasicFileAttributes.class);
-        return Arrays.asList(obs.lastModifiedTime(), obs.size(), obs.fileKey(), a.lastModifiedTime(), a.size(), a.fileKey(), b.lastModifiedTime(), b.size(), b.fileKey(),
-                Files.getLastModifiedTime(window));
+    ThiessenController(ObjectMapper mapper, String mapFile, String schemeFile, String mapId,
+                       String timeType, String windowFile) {
+        this(mapper, Collections.singletonMap(mapId, Paths.get(mapFile)), schemeFile, timeType, windowFile);
+    }
+
+    ThiessenController(ObjectMapper mapper, Map<String, Path> maps, String schemeFile, String timeType, String windowFile) {
+        this.mapper = mapper;
+        this.maps = new TreeMap<>(maps);
+        this.scheme = Paths.get(schemeFile);
+        this.window = Paths.get(windowFile);
+        this.timeType = timeType;
+    }
+
+    @GetMapping("/maps")
+    public Set<String> maps() {
+        return Collections.unmodifiableSet(maps.keySet());
+    }
+
+    private List<Object> version(Path map) throws IOException {
+        List<Object> version = new ArrayList<>();
+        version.add(map);
+        for (Path file : Arrays.asList(map, scheme, window)) {
+            BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class);
+            Collections.addAll(version, attrs.lastModifiedTime(), attrs.size(), attrs.fileKey());
+        }
+        return version;
     }
 
     private synchronized ThiessenCatalog load(String requestedId, String mapVersion) {
-        if (!mapId.equals(requestedId)) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "地图不存在");
+        Path map = requestedId == null ? null : maps.get(requestedId);
+        if (map == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "地图不存在");
+        if (!ThiessenMapAvailable.readable(map)) {
+            cached = null;
+            loadedVersion = null;
+            basinLayers.clear();
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "未启用泰森多边形，请检查地图文件");
+        }
         try {
-            List<Object> current = version();
+            List<Object> current = version(map);
             if (!current.equals(loadedVersion)) {
-                ThiessenCatalog next = new ThiessenCatalog(mapper, map, scheme, window, timeType, observationScheme);
-                if (!current.equals(version())) throw new java.io.IOException("读取时文件已变化");
+                ThiessenCatalog next = new ThiessenCatalog(mapper, map, scheme, window, timeType);
+                if (!current.equals(version(map))) throw new java.io.IOException("读取时文件已变化");
                 cached = next;
                 basinLayers.clear();
                 loadedVersion = current;
@@ -132,15 +147,16 @@ public class ThiessenController {
     }
 
     @GetMapping("/regions/{regionId}/stations")
-    public ObjectNode stations(@PathVariable String regionId, @RequestParam String mapId,
-                               @RequestParam String mapVersion) throws IOException {
+    public ObjectNode stationList(@PathVariable String regionId, @RequestParam String mapId,
+                                  @RequestParam String mapVersion, @RequestParam(required = false) String type) throws IOException {
+        if (type != null && !"day".equals(type) && !"hour".equals(type)) throw new IllegalArgumentException("无效的方案类型");
         ThiessenCatalog catalog = load(mapId, mapVersion);
         if (!catalog.regions.containsKey(regionId)) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "区域不存在");
         }
         ObjectNode result = mapper.createObjectNode().put("regionId", regionId)
                 .put("mapVersion", catalog.mapVersion).put("associationVersion", catalog.associationVersion);
-        Set<String> selected = new LinkedHashSet<>(catalog.defaults.getOrDefault(regionId, Collections.emptySet()));
+        Set<String> selected = new LinkedHashSet<>(catalog.defaultStations(type, regionId));
         GeoJsonWriter writer = new GeoJsonWriter(12);
         writer.setEncodeCRS(false);
         result.set("boundary", mapper.readTree(writer.write(catalog.regions.get(regionId).geometry)));
@@ -148,13 +164,13 @@ public class ThiessenController {
         missing.removeAll(catalog.stations.keySet());
         result.set("unmatchedStationIds", mapper.valueToTree(missing));
         selected.removeAll(missing);
-        result.set("stationIds", mapper.valueToTree(selected));
+        boolean useGeometry = selected.isEmpty();
         // 实况面板只需配置中的原权重，雨量由原页面提供。
         ObjectNode reference = result.putObject("referenceWeights");
-        for (String type : Arrays.asList("hour", "day")) {
-            Map<String, Double> weights = catalog.referenceWeights.get(type + "/" + regionId);
+        for (String step : Arrays.asList("hour", "day")) {
+            Map<String, Double> weights = catalog.referenceWeights.get(step + "/" + regionId);
             if (weights == null || weights.isEmpty()) continue;
-            ObjectNode byStation = reference.putObject(type);
+            ObjectNode byStation = reference.putObject(step);
             weights.forEach((id, weight) -> byStation.put(id, weight.doubleValue()));
         }
         org.locationtech.jts.geom.Geometry region = catalog.regions.get(regionId).geometry;
@@ -164,9 +180,17 @@ public class ThiessenController {
         com.fasterxml.jackson.databind.node.ArrayNode rows = result.putArray("candidates");
         for (ThiessenCatalog.Feature point : catalog.stations.values()) {
             ObjectNode candidate = mapper.valueToTree(point);
-            rows.add(candidate.put("insideRegion", prepared.covers(point.geometry)));
+            boolean inside = prepared.covers(point.geometry);
+            rows.add(candidate.put("insideRegion", inside));
+            if (useGeometry && inside) selected.add(point.id);
         }
+        result.put("selectionSource", useGeometry ? "geometry" : "scheme");
+        result.set("stationIds", mapper.valueToTree(selected));
         return result;
+    }
+
+    ObjectNode stations(String regionId, String mapId, String mapVersion) throws IOException {
+        return stationList(regionId, mapId, mapVersion, null);
     }
 
     private ObjectNode compute(Callable<ObjectNode> task) throws IOException {
@@ -227,7 +251,7 @@ public class ThiessenController {
         try {
             ObjectNode preview = compute(() ->
                     new ThiessenPreview(mapper, options).calculate(catalog, request.regionId, request.stationIds));
-            preview.put("mapId", mapId);
+            preview.put("mapId", request.mapId);
             cacheWeights(preview, owner(http));
             LOG.info("requestId={} mapVersion={} regionId={} stations={} algorithm={} repaired={} valid={} elapsedMs={}",
                     requestId(http), catalog.mapVersion, request.regionId, request.stationIds.size(), preview.get("algorithm"),
