@@ -25,7 +25,16 @@ import org.springframework.beans.factory.annotation.Autowired;
 @EnableConfigurationProperties(ThiessenOptions.class)
 @RestController
 @RequestMapping("/api/gis/thiessen")
-public class ThiessenController {
+public class ThiessenController implements MapRainStations {
+    @Override
+    public Set<String> supplementaryIds(String mapId, String step) {
+        ThiessenCatalog catalog = load(mapId, null);
+        if (!catalog.basinStations.containsKey(step) || !catalog.basinStations.get(step).isEmpty()) {
+            return Collections.emptySet();
+        }
+        return Collections.unmodifiableSet(catalog.stations.keySet());
+    }
+
     private static final Logger LOG = LoggerFactory.getLogger(ThiessenController.class);
     private ThiessenOptions options = new ThiessenOptions();
     private ThreadPoolExecutor workers = pool(2);
@@ -156,6 +165,7 @@ public class ThiessenController {
         }
         ObjectNode result = mapper.createObjectNode().put("regionId", regionId)
                 .put("mapVersion", catalog.mapVersion).put("associationVersion", catalog.associationVersion);
+        result.put("schemeRegionId", catalog.schemeRegionId(type, regionId));
         Set<String> selected = new LinkedHashSet<>(catalog.defaultStations(type, regionId));
         GeoJsonWriter writer = new GeoJsonWriter(12);
         writer.setEncodeCRS(false);

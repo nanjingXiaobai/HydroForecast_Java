@@ -70,6 +70,13 @@ import java.util.stream.Collectors;
 @PropertySource(value = {"classpath:floodConfig.properties",}, encoding = "utf-8")
 @Component
 public class FloodResults {
+    private static com.yr.wds.xinyidai.common.cev.flood.thiessen.MapRainStations mapRainStations;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setMapRainStations(com.yr.wds.xinyidai.common.cev.flood.thiessen.MapRainStations source) {
+        mapRainStations = source;
+    }
+
 
     /** 供应商定义的运行时虚拟降雨源名称，不能作为真实气象产品提交权重或查询数据库。 */
     private static final String MULTI_SOURCE_WEIGHTED_RAIN_NAME = "多产品加权";
@@ -3845,6 +3852,21 @@ public class FloodResults {
 
         //Map<Calendar, Map<HFPreStation, String>>
         Map<Calendar, Map<HFPreStation, String>> map = hfWebService.getHisPreRainDataMap(params.getString("userName"), fanAn, timeStep);
+        Map<Long, Map<String, Double>> extra = Collections.emptyMap();
+        String mapId = params.getString("thiessenMapId");
+        if (mapRainStations != null && mapId != null && !map.isEmpty()) {
+            try {
+                HFRunConSet run = hfWebService.getRunconset(params.getString("userName"));
+                String step = run.getTimeType() == RSTime.RSTimeType.RSDay ? "day" : "hour";
+                Set<String> ids = new LinkedHashSet<>(mapRainStations.supplementaryIds(mapId, step));
+                for (Map<HFPreStation, String> row : map.values()) {
+                    for (HFPreStation station : row.keySet()) ids.remove(String.valueOf(station.getPreStaSenid()));
+                }
+                if (!ids.isEmpty()) extra = MapStationRainfall.read(ids, run, timeStep);
+            } catch (RuntimeException ex) {
+                org.slf4j.LoggerFactory.getLogger(FloodResults.class).warn("地图站雨量读取失败，保留原实况数据", ex);
+            }
+        }
 
         List<JSONObject> tableData = new LinkedList<>();
 
@@ -3869,6 +3891,7 @@ public class FloodResults {
 
             js.put("Time", time);
 
+            js.putAll(extra.getOrDefault(key.getTimeInMillis(), Collections.emptyMap()));
             for (HFPreStation hfPreStation : value.keySet()) {
 
                 String name = hfPreStation.getName();

@@ -48,6 +48,7 @@ final class ThiessenCatalog {
     private final String defaultType;
     final Map<String, Set<String>> defaults = new LinkedHashMap<>();
     final Map<String, Map<String, Double>> referenceWeights = new HashMap<>();
+    final Map<String, String> schemeRegionIds = new HashMap<>();
     final Map<String, String> areaPoints = new HashMap<>();
     final Map<String, String> stationPoints = new HashMap<>();
     final Map<String, List<Integer>> steps = new LinkedHashMap<>();
@@ -136,15 +137,27 @@ final class ThiessenCatalog {
                 }
             }
         }
+        // 不同模型可重复声明同一区间，同名不同编号则不能仅凭名称关联。
+        Map<String, String> names = new HashMap<>();
+        for (Feature region : regions.values()) {
+            String name = region.name.trim();
+            if (!name.isEmpty()) names.merge(name, region.id, (a, b) -> "");
+        }
         for (Element selected : children(root, "scheme")) {
-            String schemeType = value(selected, "timeType");
-            if ("RSHour".equals(schemeType) || "RSDay".equals(schemeType)) {
-                String prefix = "RSHour".equals(schemeType) ? "hour/" : "day/";
-                NodeList regionsInScheme = selected.getElementsByTagName("region");
-                for (int i = 0; i < regionsInScheme.getLength(); i++) {
-                    Element region = (Element) regionsInScheme.item(i);
-                    String key = prefix + value(region, "regionId");
-                    referenceWeights.merge(key, singleUnitWeights(region), (a, b) -> Collections.emptyMap());
+            String type = value(selected, "timeType");
+            if (!"RSHour".equals(type) && !"RSDay".equals(type)) continue;
+            String prefix = "RSHour".equals(type) ? "hour/" : "day/";
+            NodeList nodes = selected.getElementsByTagName("region");
+            for (int i = 0; i < nodes.getLength(); i++) {
+                Element region = (Element) nodes.item(i);
+                String id = value(region, "regionId");
+                if (id.isEmpty()) continue;
+                String name = value(region, "regionName");
+                Feature direct = regions.get(id);
+                String mapId = direct != null && (name.isEmpty() || name.equals(direct.name.trim()))
+                        ? id : names.get(name);
+                if (mapId != null && !mapId.isEmpty()) {
+                    schemeRegionIds.merge(prefix + mapId, id, (a, b) -> a.equals(b) ? a : "");
                 }
             }
         }
@@ -152,6 +165,15 @@ final class ThiessenCatalog {
         String preferred = "RSDay".equals(timeType) ? "day" : "hour";
         defaultType = basinStations.containsKey(preferred) ? preferred : basinStations.keySet().iterator().next();
         associationVersion = defaultType + "-" + DigestUtils.md5DigestAsHex(xml);
+        Map<String, String> mapIds = new HashMap<>();
+        schemeRegionIds.forEach((key, id) -> {
+            int split = key.indexOf('/') + 1;
+            if (!id.isEmpty()) mapIds.merge(key.substring(0, split) + id, key.substring(split), (a, b) -> "");
+        });
+        schemeRegionIds.entrySet().removeIf(e -> {
+            int split = e.getKey().indexOf('/') + 1;
+            return !e.getKey().substring(split).equals(mapIds.get(e.getKey().substring(0, split) + e.getValue()));
+        });
         for (Element selected : children(root, "scheme")) {
             String step = value(selected, "timeType");
             if (!"RSDay".equals(step) && !"RSHour".equals(step)) continue;
@@ -165,13 +187,21 @@ final class ThiessenCatalog {
             NodeList nodes = selected.getElementsByTagName("region");
             for (int i = 0; i < nodes.getLength(); i++) {
                 Element region = (Element) nodes.item(i);
-                String id = value(region, "regionId");
-                if (!regions.containsKey(id)) continue;
+                String schemeId = value(region, "regionId");
+                String id = mapIds.get(type + "/" + schemeId);
+                if (id == null || id.isEmpty()) continue;
+                // 名称关联只用于原区间数据，异号区间按地图坐标选站。
+                boolean spatial = !id.equals(schemeId);
                 Element section = (Element) region.getParentNode();
                 String sectionId = value(section, "interSecId");
                 if (sectionId.isEmpty()) sectionId = value(section, "outSecId");
                 if (type.equals(defaultType) && sectionId.matches("[0-9]+")) {
                     areaPoints.put(id, Long.toString(Math.addExact(Long.parseLong(sectionId), 5000L)));
+                }
+                if (spatial) continue;
+                Map<String, Double> weights = singleUnitWeights(region);
+                if (stations.keySet().containsAll(weights.keySet())) {
+                    referenceWeights.merge(type + "/" + id, weights, (a, b) -> Collections.emptyMap());
                 }
                 Set<String> ids = defaults.computeIfAbsent(type + "/" + id, key -> new LinkedHashSet<>());
                 for (Element unit : children(region, "unit")) {
@@ -184,6 +214,11 @@ final class ThiessenCatalog {
                 }
             }
         }
+    }
+
+    String schemeRegionId(String type, String regionId) {
+        String step = basinStations.containsKey(type) ? type : defaultType;
+        return schemeRegionIds.get(step + "/" + regionId);
     }
 
     Set<String> defaultStations(String type, String regionId) {

@@ -39,6 +39,7 @@ class ThiessenTest {
         JsonNode day = api.layer(id, "day");
         assertEquals("map", day.path("selectionSource").asText());
         assertEquals(270, day.path("features").size());
+        Set<String> matched = new HashSet<>(), assigned = new HashSet<>();
         int counts = 0;
         for (JsonNode region : regions.get("regions")) {
             ThiessenController.PreviewRequest req = new ThiessenController.PreviewRequest();
@@ -48,6 +49,15 @@ class ThiessenTest {
             JsonNode data = api.stationList(req.regionId, id, req.mapVersion, "day");
             assertEquals("geometry", data.path("selectionSource").asText());
             assertEquals(270, data.get("candidates").size());
+            assertTrue(matched.add(data.get("schemeRegionId").asText()));
+            assertFalse(data.get("schemeRegionId").isNull());
+            assertEquals(0, data.path("referenceWeights").size());
+            assertEquals(0, data.path("unmatchedStationIds").size());
+            if ("17500001".equals(req.regionId)) {
+                assertEquals("1701", data.get("schemeRegionId").asText());
+                assertEquals(7, data.get("stationIds").size());
+            }
+            data.get("stationIds").forEach(s -> assigned.add(s.asText()));
             req.associationVersion = data.get("associationVersion").asText();
             req.stationIds = new ArrayList<>();
             data.get("stationIds").forEach(s -> req.stationIds.add(s.asText()));
@@ -60,6 +70,7 @@ class ThiessenTest {
             counts++;
         }
         System.out.println("LiShui calculated regions=" + counts);
+        assertEquals(242, assigned.size());
         assertEquals(22, counts);
     }
 
