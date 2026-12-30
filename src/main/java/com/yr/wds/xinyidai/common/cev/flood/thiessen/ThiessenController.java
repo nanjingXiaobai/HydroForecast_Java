@@ -24,7 +24,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 @org.springframework.context.annotation.Conditional(ThiessenMapAvailable.class)
 @EnableConfigurationProperties(ThiessenOptions.class)
 @RestController
-@RequestMapping("/api/gis/thiessen")
 public class ThiessenController implements MapRainStations {
     @Override
     public Set<String> supplementaryIds(String mapId, String step) {
@@ -61,7 +60,7 @@ public class ThiessenController implements MapRainStations {
     static org.springframework.boot.web.servlet.FilterRegistrationBean<ThiessenFilter> thiessenHttp(ThiessenOptions options) {
         org.springframework.boot.web.servlet.FilterRegistrationBean<ThiessenFilter> bean =
                 new org.springframework.boot.web.servlet.FilterRegistrationBean<>(new ThiessenFilter(options));
-        bean.addUrlPatterns("/api/gis/thiessen/*");
+        bean.addUrlPatterns("/api/gis/thiessen/*", "/forecast/thiessen/*");
         return bean;
     }
 
@@ -103,7 +102,7 @@ public class ThiessenController implements MapRainStations {
         this.timeType = timeType;
     }
 
-    @GetMapping("/maps")
+    @GetMapping({"/api/gis/thiessen/maps", "/forecast/thiessen/maps"})
     public Set<String> maps() {
         return Collections.unmodifiableSet(maps.keySet());
     }
@@ -145,7 +144,7 @@ public class ThiessenController implements MapRainStations {
         return cached;
     }
 
-    @GetMapping("/regions")
+    @GetMapping({"/api/gis/thiessen/regions", "/forecast/thiessen/regions"})
     public ObjectNode regions(@RequestParam String mapId,
                               @RequestParam(required = false) String mapVersion) {
         ThiessenCatalog catalog = load(mapId, mapVersion);
@@ -155,7 +154,7 @@ public class ThiessenController implements MapRainStations {
         return result;
     }
 
-    @GetMapping("/regions/{regionId}/stations")
+    @GetMapping({"/api/gis/thiessen/regions/{regionId}/stations", "/forecast/thiessen/regions/{regionId}/stations"})
     public ObjectNode stationList(@PathVariable String regionId, @RequestParam String mapId,
                                   @RequestParam String mapVersion, @RequestParam(required = false) String type) throws IOException {
         if (type != null && !"day".equals(type) && !"hour".equals(type)) throw new IllegalArgumentException("无效的方案类型");
@@ -224,7 +223,7 @@ public class ThiessenController implements MapRainStations {
 
     private final Map<String, ObjectNode> basinLayers = new HashMap<>();
 
-    @GetMapping("/layer")
+    @GetMapping({"/api/gis/thiessen/layer", "/forecast/thiessen/layer"})
     public ObjectNode layer(@RequestParam String mapId, @RequestParam(defaultValue = "hour") String type) throws IOException {
         if (!"hour".equals(type) && !"day".equals(type)) throw new IllegalArgumentException("无效的方案类型");
         final ThiessenCatalog catalog;
@@ -250,7 +249,7 @@ public class ThiessenController implements MapRainStations {
         public List<String> stationIds;
     }
 
-    @PostMapping("/preview")
+    @PostMapping({"/api/gis/thiessen/preview", "/forecast/thiessen/preview"})
     public ObjectNode preview(@RequestBody PreviewRequest request, HttpServletRequest http) throws IOException {
         http.setAttribute("thiessenRegion", request.regionId);
         long started = System.nanoTime();
@@ -303,7 +302,7 @@ public class ThiessenController implements MapRainStations {
         return weights;
     }
 
-    @GetMapping("/regions/{regionId}/rainfall")
+    @GetMapping("/api/gis/thiessen/regions/{regionId}/rainfall")
     public ObjectNode rainfall(@PathVariable String regionId, @RequestParam String mapId,
                                @RequestParam String mapVersion, @RequestParam String previewId, @RequestParam String type,
                                @RequestParam int span, @RequestParam(defaultValue = "1") int intervals,
